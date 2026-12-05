@@ -59,8 +59,14 @@ fn v22_absolute_values() {
     assert_eq!(w::MARKET_INSURANCE_OFF, 925);
     assert_eq!(w::MARKET_INS_CREDIT_RESERVED_OFF, 1069);
     assert_eq!(w::MARKET_INS_BUDGET_TOTAL_OFF, 1085);
-    // A cap-1 market: header 592 + engine header 790 + one asset slot (1024 wrapper blob + 1637 engine slot).
-    assert_eq!(w::MARKET_GROUP_OFF + w::MARKET_GROUP_LEN + 2661, 4043);
+    // A cap-1 market: header 592 + engine header 790 + one asset slot (1024 wrapper blob + 1701 engine slot).
+    assert_eq!(w::MARKET_GROUP_OFF + w::MARKET_GROUP_LEN + 2725, 4107);
+    assert_eq!(w::MARKET_ASSET_SLOT_LEN, 2725);
+    assert_eq!(w::ASSET_STALE_COUNT_LONG_OFF, 369);
+    assert_eq!(w::SLOT_INS_BUDGET_LONG_OFF, 659);
+    assert_eq!(w::ASSET0_STALE_COUNT_LONG_OFF, 2775);
+    assert_eq!(w::ASSET0_INS_BUDGET_LONG_OFF, 3065);
+    assert_eq!(w::ASSET0_INS_SPENT_SHORT_OFF, 3113);
 }
 
 #[test]
@@ -76,7 +82,7 @@ fn state_and_cpi_consume_the_single_source() {
 /// (1266) and NOT at 1250 must not read as Resolved. Under a stale-offset program it is.
 #[test]
 fn terminal_reader_does_not_look_at_the_v21_mode_byte() {
-    let mut d = vec![0u8; 4043];
+    let mut d = vec![0u8; 4107];
     d[0..8].copy_from_slice(&state::WRAPPER_MAGIC.to_le_bytes());
     d[8..10].copy_from_slice(&state::WRAPPER_SUPPORTED_VERSION.to_le_bytes());
     d[state::WRAPPER_OFF_KIND] = state::WRAPPER_KIND_MARKET;
@@ -90,8 +96,10 @@ fn terminal_reader_does_not_look_at_the_v21_mode_byte() {
     assert_eq!(state::read_wrapper_terminal(&d), state::WrapperTerminal::Resolved);
 }
 
-/// The 083a0d08 port shrank the engine header 806 -> 790 with no VERSION bump. An rc23 market
-/// (592 + 806 + n x 2661, VERSION 19) must be refused by every raw reader, not read 16 B off.
+/// The 083a0d08 port shrank the engine header 806 -> 790 with no VERSION bump, and engine
+/// 514e416d grew each asset slot 2661 -> 2725, also with no VERSION bump. An rc23 / live
+/// db019142 market (592 + 806 + n x 2661, VERSION 19) and the #354 header-only pin
+/// (592 + 790 + n x 2661) must be refused by every raw reader, not misread.
 #[test]
 fn an_rc23_806_byte_header_market_is_refused_by_length() {
     let stamp = |len: usize| {
@@ -112,4 +120,12 @@ fn an_rc23_806_byte_header_market_is_refused_by_length() {
         assert_eq!(state::read_wrapper_engine_insurance(&old), None);
         assert_eq!(state::read_wrapper_terminal(&new), state::WrapperTerminal::NotTerminal);
     }
+    // Live v2.2 devnet markets (db019142, 4059 B) and the #354 header-only pin (4043 B).
+    for stale in [4059usize, 4043] {
+        let d = stamp(stale);
+        assert!(!w::header_is_pinned(&d), "{stale}-byte market must not tile 1382+2725");
+        assert_eq!(state::read_wrapper_terminal(&d), state::WrapperTerminal::UnknownLayout);
+        assert_eq!(state::read_wrapper_engine_insurance(&d), None);
+    }
+    assert!(w::header_is_pinned(&stamp(4107)));
 }

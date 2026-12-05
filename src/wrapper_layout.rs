@@ -84,16 +84,22 @@ pub const GROUP_INS_BUDGET_TOTAL_OFF: usize = 493;
 pub const GROUP_MAX_MARKET_SLOTS_OFF: usize = 34;
 /// Header-relative engine `vault` (u128 LE). `offset_of!` against engine 3ce4cbd1: 333 (317 since the 083a0d08 port).
 pub const GROUP_VAULT_OFF: usize = 317;
-/// `AssetStateV16Account` (first field of the engine slot) offsets, engine 3ce4cbd1:
-/// `stale_account_count_long` / `_short` (u64 LE). M-1b LOW: a stale K/F cohort carries a hidden
-/// loss reservation the stake program cannot compute, so the bind fails closed while either > 0.
-pub const ASSET_STALE_COUNT_LONG_OFF: usize = 337;
-pub const ASSET_STALE_COUNT_SHORT_OFF: usize = 345;
-/// `EngineAssetSlotV16Account` per-domain insurance budget / spent (u128 LE), engine 3ce4cbd1.
-pub const SLOT_INS_BUDGET_LONG_OFF: usize = 627;
-pub const SLOT_INS_BUDGET_SHORT_OFF: usize = 643;
-pub const SLOT_INS_SPENT_LONG_OFF: usize = 659;
-pub const SLOT_INS_SPENT_SHORT_OFF: usize = 675;
+/// `AssetStateV16Account` (first field of the engine slot) offsets, engine 514e416d:
+/// `stale_account_count_long` / `_short` (u64 LE). #449 / c030aa40 inserted
+/// `raw_basis_sum_{long,short}_q` (+32 B) after `oi_eff_short_q` and before
+/// `stored_pos_count_*`, so these sit 32 B later than the 3ce4cbd1 pin (337 / 345).
+/// M-1b LOW: a stale K/F cohort carries a hidden loss reservation the stake program
+/// cannot compute, so the bind fails closed while either > 0.
+pub const ASSET_STALE_COUNT_LONG_OFF: usize = 369;
+pub const ASSET_STALE_COUNT_SHORT_OFF: usize = 377;
+/// `EngineAssetSlotV16Account` per-domain insurance budget / spent (u128 LE), engine 514e416d.
+/// These sit immediately after `AssetStateV16Account`, which grew +32 B for raw_basis_sum
+/// (3ce4cbd1 pin was 627 / 643 / 659 / 675). The later +32 B `provider_protection_floor_*`
+/// words are appended LAST and do not move these fields.
+pub const SLOT_INS_BUDGET_LONG_OFF: usize = 659;
+pub const SLOT_INS_BUDGET_SHORT_OFF: usize = 675;
+pub const SLOT_INS_SPENT_LONG_OFF: usize = 691;
+pub const SLOT_INS_SPENT_SHORT_OFF: usize = 707;
 
 /// Fixed wrapper-owned region at the start of every asset slot (`Market.wrapper`).
 pub const ASSET_ORACLE_WRAPPER_LEN: usize = 1024;
@@ -183,12 +189,12 @@ const _: () = assert!(MARKET_INS_BUDGET_TOTAL_OFF == 1085);
 const _: () = assert!(MARKET_MAX_MARKET_SLOTS_OFF == 626);
 const _: () = assert!(MARKET_VAULT_OFF == 909);
 const _: () = assert!(ASSET0_ENGINE_SLOT_OFF == 2406);
-const _: () = assert!(ASSET0_STALE_COUNT_LONG_OFF == 2743);
-const _: () = assert!(ASSET0_STALE_COUNT_SHORT_OFF == 2751);
-const _: () = assert!(ASSET0_INS_BUDGET_LONG_OFF == 3033);
-const _: () = assert!(ASSET0_INS_BUDGET_SHORT_OFF == 3049);
-const _: () = assert!(ASSET0_INS_SPENT_LONG_OFF == 3065);
-const _: () = assert!(ASSET0_INS_SPENT_SHORT_OFF == 3081);
+const _: () = assert!(ASSET0_STALE_COUNT_LONG_OFF == 2775);
+const _: () = assert!(ASSET0_STALE_COUNT_SHORT_OFF == 2783);
+const _: () = assert!(ASSET0_INS_BUDGET_LONG_OFF == 3065);
+const _: () = assert!(ASSET0_INS_BUDGET_SHORT_OFF == 3081);
+const _: () = assert!(ASSET0_INS_SPENT_LONG_OFF == 3097);
+const _: () = assert!(ASSET0_INS_SPENT_SHORT_OFF == 3113);
 const _: () = assert!(GROUP_MAX_MARKET_SLOTS_OFF + 4 <= MARKET_GROUP_LEN);
 const _: () = assert!(ASSET0_INSURANCE_AUTHORITY_OFF == 1406);
 const _: () = assert!(ASSET0_INSURANCE_OPERATOR_OFF == 1438);
@@ -203,16 +209,20 @@ const _: () = assert!(GROUP_MODE_OFF < MARKET_GROUP_LEN);
 const _: () = assert!(GROUP_MODE_OFF + 1 + 8 <= MARKET_GROUP_LEN);
 const _: () = assert!(GROUP_INSURANCE_OFF + 16 <= MARKET_GROUP_LEN);
 
-/// One wrapper asset slot: the 1024-byte wrapper region + the 1637-byte engine slot.
-pub const MARKET_ASSET_SLOT_LEN: usize = ASSET_ORACLE_WRAPPER_LEN + 1637;
-const _: () = assert!(MARKET_ASSET_SLOT_LEN == 2661);
+/// One wrapper asset slot: the 1024-byte wrapper region + the 1701-byte engine slot
+/// (1637 + 32 raw_basis_sum inside AssetState + 32 provider_protection floors appended last).
+/// Engine 514e416d / wrapper 30081c90 (and feat/v22-rc23 including tag 126).
+pub const MARKET_ASSET_SLOT_LEN: usize = ASSET_ORACLE_WRAPPER_LEN + 1701;
+const _: () = assert!(MARKET_ASSET_SLOT_LEN == 2725);
 /// Wrapper account kind byte of a market.
 const KIND_MARKET: u8 = 1;
 
 /// True iff a market account of `len` bytes is exactly this layout's header + whole asset slots.
-/// The upstream 083a0d08 port shrank the engine header 806 -> 790 without a VERSION bump, so an
-/// older VERSION-19 market (592 + 806 + n x 2661) is told apart only by its length: it never
-/// tiles this layout (16 is not a multiple of 2661), so it is refused instead of misread -16 off.
+/// The upstream 083a0d08 port shrank the engine header 806 -> 790 without a VERSION bump, and
+/// engine 514e416d grew each asset slot 2661 -> 2725, still without a VERSION bump. Older
+/// VERSION-19 markets are told apart only by length: live db019142 accounts (592 + 806 + n x 2661
+/// = 4059 for cap-1) and the #354 header-only pin (592 + 790 + n x 2661 = 4043 for cap-1) never
+/// tile this layout, so they are refused instead of being misread.
 pub fn market_len_tiles(len: usize) -> bool {
     len >= MIN_MARKET_ACCOUNT_LEN && (len - MIN_MARKET_ACCOUNT_LEN) % MARKET_ASSET_SLOT_LEN == 0
 }
