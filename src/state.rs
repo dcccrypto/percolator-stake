@@ -1707,10 +1707,10 @@ pub struct WrapperBindInsurance {
     /// Engine `config.max_market_slots` (626).
     pub max_market_slots: u32,
     /// ASSET 0's own remaining budget: `(budget_long - spent_long) + (budget_short - spent_short)`
-    /// from its engine slot (3033 / 3049 / 3065 / 3081), i.e. the wrapper's
+    /// from its engine slot (3065 / 3081 / 3097 / 3113), i.e. the wrapper's
     /// `market_insurance_remaining_view(group, 0)` before its `min(insurance)`.
     pub asset0_budget_remaining: u128,
-    /// Asset 0's stale K/F cohorts (2743 / 2751): non-zero = a hidden loss reservation exists.
+    /// Asset 0's stale K/F cohorts (2775 / 2783): non-zero = a hidden loss reservation exists.
     pub asset0_stale_long: u64,
     pub asset0_stale_short: u64,
 }
@@ -1827,7 +1827,7 @@ mod tests {
     // ── F-9: wrapper terminal-state reader + terminal booking ──
 
     fn wrapper_market_with_mode(mode: u8) -> Vec<u8> {
-        let mut d = vec![0u8; 4043]; // cap-1 market: 592 + 790 + 2661
+        let mut d = vec![0u8; 4107]; // cap-1 market: 592 + 790 + 2725
         d[0..8].copy_from_slice(&WRAPPER_MAGIC.to_le_bytes());
         d[8..10].copy_from_slice(&WRAPPER_SUPPORTED_VERSION.to_le_bytes());
         d[WRAPPER_OFF_KIND] = WRAPPER_KIND_MARKET;

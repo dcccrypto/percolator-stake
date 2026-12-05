@@ -54,7 +54,7 @@ const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 // v2.2 (wrapper VERSION 19) market account length for capacity 1: 592 + 806 + 2437.
 // (v2.1 / VERSION 18: 3675; see f3_dead_share_accrue_guard_e2e.rs.)
-const MARKET_LEN_V18_CAP1: usize = 4043;
+const MARKET_LEN_V18_CAP1: usize = 4107;
 // Asset-0 raw offsets: the SAME constants the program reads at runtime (v2.2 layout 19; the
 // pin test `wrapper_layout_v22_pin` re-derives them against the real wrapper types).
 use percolator_stake::wrapper_layout::{
@@ -1563,7 +1563,7 @@ fn closeout_m1_seed_excludes_other_claims_in_insurance_forged_fee_leg() {
     assert_eq!(rd(percolator_stake::wrapper_layout::MARKET_INS_CREDIT_RESERVED_OFF), 0, "PIN 1085");
     let b = percolator_stake::state::read_wrapper_bind_insurance(&m.data).expect("pinned");
     assert_eq!(b.max_market_slots, 1, "PIN: max_market_slots @626 on the real wrapper");
-    assert_eq!(b.asset0_budget_remaining, BUDGET as u128, "PIN: asset-0 slot budget/spent @3049..3113");
+    assert_eq!(b.asset0_budget_remaining, BUDGET as u128, "PIN: asset-0 slot budget/spent @3065..3129");
     assert_eq!((b.asset0_stale_long, b.asset0_stale_short), (0, 0), "PIN: stale counts @2759/2767");
     assert_eq!(b.vault, rd(percolator_stake::wrapper_layout::MARKET_INSURANCE_OFF - 16), "PIN vault @925");
     let p = read_pool(&w.svm, &w.pool);

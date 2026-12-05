@@ -5,8 +5,8 @@
 //! For each wrapper .so it runs a REAL InitMarket and a REAL ResolveMarket (tag 19,
 //! signed by the init signer = marketauth), then asserts that on the real bytes:
 //!   * the header is magic "PERCV16\0", VERSION == `WRAPPER_SUPPORTED_VERSION` (19),
-//!     kind == market, and len >= `WRAPPER_MIN_MARKET_LEN` (1398);
-//!   * byte `WRAPPER_OFF_MODE` (1266) is 0 while Live and 1 after ResolveMarket;
+//!     kind == market, and len >= `WRAPPER_MIN_MARKET_LEN` (1382);
+//!   * byte `WRAPPER_OFF_MODE` (1250) is 0 while Live and 1 after ResolveMarket;
 //!   * `read_wrapper_terminal` classifies them NotTerminal, then Resolved.
 //!
 //! Which .so files: `F9_WRAPPER_SOS` (colon-separated paths). If it is unset, the
@@ -46,9 +46,16 @@ use std::str::FromStr;
 /// Builds whose header VERSION is 19 (v2.2 layout). For THESE the supported-version gate may not
 /// route them to the fail-closed branch below: a stale `WRAPPER_SUPPORTED_VERSION` would
 /// otherwise make this whole test pass vacuously (it only NOTEs and skips the offset pin).
-const V19_PINNED_SHAS: &[&str] = &["7ce84f7b1456675d7cd29eb38148a11c2ff2159be38f084ab5487283ec4baf6f"];
+const V19_PINNED_SHAS: &[&str] = &[
+    "7ce84f7b1456675d7cd29eb38148a11c2ff2159be38f084ab5487283ec4baf6f",
+    "ac35d6b47735d9d123c47602188ef6d1c574ca6f3b319c7a9183af9bf1e81f2c",
+];
 
 const PINNED_WRAPPERS: &[(&str, &str)] = &[
+    (
+        "ac35d6b47735d9d123c47602188ef6d1c574ca6f3b319c7a9183af9bf1e81f2c",
+        "feat/v22-rc23-2026-10-22@ed787e6d (tag 126 in tree, engine 514e416d, cargo-build-sbf 3.1.15 --features devnet; LiteSVM e2e bytes, not the on-chain Agave 4.4.2 V3 ELF)",
+    ),
     (
         "7ce84f7b1456675d7cd29eb38148a11c2ff2159be38f084ab5487283ec4baf6f",
         "feat/v22-wave-b@ccba2355 (Wave B, VERSION 19, engine fe1a425e, --features devnet)",
@@ -69,10 +76,10 @@ const PINNED_WRAPPERS: &[(&str, &str)] = &[
 
 const WRAPPER_MAINNET: &str = "ESa89R5Es3rJ5mnwGybVRG1GrNt9etP11Z5V2QWD4edv";
 const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-// v2.2: cap-1 market = 592 + 806 + 2437 = 3835 (v2.1: 3675). The two offsets are the SAME
+// v2.2 / engine 514e416d cap-1 market = 592 + 790 + 2725 = 4107. The two offsets are the SAME
 // constants stake's CPI builders read at runtime, imported rather than copied, so this test
 // cannot drift from the program it pins.
-const MARKET_LEN_V19_CAP1: usize = 4043;
+const MARKET_LEN_V19_CAP1: usize = 4107;
 use percolator_stake::wrapper_layout::{ASSET0_AUTHORITY_EPOCH_OFF, MARKET_ASSET_GENERATION_FRONTIER_OFF};
 
 fn wrapper_sos() -> Vec<PathBuf> {
