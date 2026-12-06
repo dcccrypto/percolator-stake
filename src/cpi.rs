@@ -994,35 +994,47 @@ pub fn cpi_close_slab<'a>(
     dest_token: &AccountInfo<'a>, // owned by pool_pda
     token_program: &AccountInfo<'a>,
     mint: &AccountInfo<'a>,
+    aux_tail: &[AccountInfo<'a>],
     pool_seeds: &[&[u8]],
 ) -> ProgramResult {
     let data = build_close_slab_data(market)?;
+    // prog #816 (6814fad9): CloseSlab closes the market's aux PDAs (InsuranceUnits, LP-vault
+    // registry, CreatorFeePayee) to its signer and refuses Custom(137) while one recorded in asset
+    // 0's marker is missing from its accounts after [6]. Forward the caller's tail verbatim after
+    // the mint ([6]): never as a signer, writable only if the caller made it writable (the wrapper
+    // checks addresses, owner, kind and market itself; it can only drain accounts it owns).
+    let mut metas = vec![
+        AccountMeta::new(*pool_pda.key, true),
+        AccountMeta::new(*market.key, false),
+        AccountMeta::new(*wrapper_vault.key, false),
+        AccountMeta::new_readonly(*wrapper_vault_auth.key, false),
+        AccountMeta::new(*dest_token.key, false),
+        AccountMeta::new_readonly(*token_program.key, false),
+        AccountMeta::new(*mint.key, false),
+    ];
+    let mut infos = vec![
+        pool_pda.clone(),
+        market.clone(),
+        wrapper_vault.clone(),
+        wrapper_vault_auth.clone(),
+        dest_token.clone(),
+        token_program.clone(),
+        mint.clone(),
+    ];
+    for ai in aux_tail {
+        metas.push(if ai.is_writable {
+            AccountMeta::new(*ai.key, false)
+        } else {
+            AccountMeta::new_readonly(*ai.key, false)
+        });
+        infos.push(ai.clone());
+    }
     let ix = Instruction {
         program_id: *percolator_program.key,
-        accounts: vec![
-            AccountMeta::new(*pool_pda.key, true),
-            AccountMeta::new(*market.key, false),
-            AccountMeta::new(*wrapper_vault.key, false),
-            AccountMeta::new_readonly(*wrapper_vault_auth.key, false),
-            AccountMeta::new(*dest_token.key, false),
-            AccountMeta::new_readonly(*token_program.key, false),
-            AccountMeta::new(*mint.key, false),
-        ],
+        accounts: metas,
         data,
     };
-    invoke_signed(
-        &ix,
-        &[
-            pool_pda.clone(),
-            market.clone(),
-            wrapper_vault.clone(),
-            wrapper_vault_auth.clone(),
-            dest_token.clone(),
-            token_program.clone(),
-            mint.clone(),
-        ],
-        &[pool_seeds],
-    )
+    invoke_signed(&ix, &infos, &[pool_seeds])
 }
 
 // ═══════════════════════════════════════════════════════════════

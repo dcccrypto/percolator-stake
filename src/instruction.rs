@@ -463,6 +463,13 @@ pub enum StakeInstruction {
     ///   7. `[writable]` Collateral mint (read by CloseSlab only when it burns residue)
     ///   8. `[writable]` Pool vault token account (the sweep destination)
     ///   9. `[]` Percolator program (must equal pool.percolator_program)
+    ///   10.. `[writable]` Optional: the wrapper CloseSlab aux-PDA tail (prog #816), forwarded
+    ///      verbatim after CloseSlab's [6] (the mint). Pass every aux PDA recorded in asset 0's
+    ///      aux-rent marker (the LP-vault registry, each CreatorFeePayee; the InsuranceUnits ledger
+    ///      of a stake-bound market is kept by the wrapper and need not be passed), else the wrapper
+    ///      refuses `CloseSlabAuxRentOpen` (Custom 137). Their rent is paid to the pool PDA and
+    ///      forwarded to the admin with the slab refund. SDK: `fetchCloseSlabAuxTailV22`.
+    ///      Native-mint residue escheat is not supported by this proxy (CloseSlab would read [7]).
     AdminCloseSlab,
 
     /// 4: Admin updates pool configuration.
