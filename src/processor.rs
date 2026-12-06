@@ -2322,6 +2322,25 @@ fn process_cancel_cooldown_increase(
 /// irreversible and only needed once per market. On a redeploy, rotate authority
 /// and operator back to admin first, bind from the new program, and only then call
 /// BurnAssetAdmin when the new bind is final.
+/// authfreeze-d5d3ee7: `InsuranceAuthorityFrozen` (50) when the wrapper market `slab` (owned by
+/// `percolator_program`, pinned layout) has asset 0's insurance authority/operator FROZEN (p4_flags bit 4).
+/// Unknown layouts are left to the wrapper, which enforces the freeze itself.
+fn refuse_if_insurance_auth_frozen(
+    slab: &AccountInfo,
+    percolator_program: &AccountInfo,
+    what: &str,
+) -> ProgramResult {
+    if slab.owner != percolator_program.key {
+        return Ok(());
+    }
+    let frozen = state::read_wrapper_insurance_auth_frozen(&slab.try_borrow_data()?);
+    if frozen == Some(true) {
+        msg!("{}: asset 0's insurance authority is frozen (bound or wallet-frozen at birth)", what);
+        return Err(StakeError::InsuranceAuthorityFrozen.into());
+    }
+    Ok(())
+}
+
 fn process_bind_insurance_authority(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -2384,6 +2403,9 @@ fn process_bind_insurance_authority(
     if pool_percolator != percolator_program.key.to_bytes() {
         return Err(StakeError::InvalidPercolatorProgram.into());
     }
+    // authfreeze-d5d3ee7: asset 0's insurance keys are birth-frozen (Toly `Market.insuranceAuth`). Refuse
+    // before any CPI with a clear code; the wrapper enforces the same rule (its Custom 138).
+    refuse_if_insurance_auth_frozen(slab, percolator_program, "BindInsuranceAuthority")?;
 
     // CLOSE-OUT RULE (2026-10-14, every v5 risk mode): record the creator's insurance seed = the
     // creator's OWN money in the fund at the moment the pool takes custody of it (M-1 / M-1b,
@@ -2687,6 +2709,9 @@ fn process_rotate_insurance_operator(
     if pool_percolator != percolator_program.key.to_bytes() {
         return Err(StakeError::InvalidPercolatorProgram.into());
     }
+    // authfreeze-d5d3ee7: asset 0's insurance keys are birth-frozen (Toly `Market.insuranceAuth`). Refuse
+    // before any CPI with a clear code; the wrapper enforces the same rule (its Custom 138).
+    refuse_if_insurance_auth_frozen(slab, percolator_program, "RotateInsuranceOperator")?;
 
     let (expected_vault_auth, vault_auth_bump) =
         state::derive_vault_authority(program_id, pool_pda.key);
@@ -2785,6 +2810,9 @@ fn process_rotate_insurance_authority(
     if pool_percolator != percolator_program.key.to_bytes() {
         return Err(StakeError::InvalidPercolatorProgram.into());
     }
+    // authfreeze-d5d3ee7: asset 0's insurance keys are birth-frozen (Toly `Market.insuranceAuth`). Refuse
+    // before any CPI with a clear code; the wrapper enforces the same rule (its Custom 138).
+    refuse_if_insurance_auth_frozen(slab, percolator_program, "RotateInsuranceAuthority")?;
 
     // Derive + verify the vault_auth PDA (the CURRENT authority we sign as).
     let (expected_vault_auth, vault_auth_bump) =

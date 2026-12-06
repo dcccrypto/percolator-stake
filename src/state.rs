@@ -1792,6 +1792,19 @@ pub fn read_wrapper_asset0_insurance_keys(data: &[u8]) -> Option<([u8; 32], [u8;
     ))
 }
 
+/// authfreeze-d5d3ee7: whether asset 0's insurance authority/operator are FROZEN (wrapper p4_flags bit 4)
+/// on a pinned-layout wrapper MARKET account. `None` for anything else: the caller then skips its
+/// pre-check and the wrapper (which enforces the freeze itself) decides.
+pub fn read_wrapper_insurance_auth_frozen(data: &[u8]) -> Option<bool> {
+    if !crate::wrapper_layout::header_is_pinned(data)
+        || data.get(WRAPPER_OFF_KIND) != Some(&WRAPPER_KIND_MARKET)
+    {
+        return None;
+    }
+    let flags = *data.get(crate::wrapper_layout::ASSET0_P4_FLAGS_OFF)?;
+    Some(flags & crate::wrapper_layout::P4_FLAG_INSURANCE_AUTH_FROZEN != 0)
+}
+
 pub fn derive_pool_pda(program_id: &Pubkey, slab: &Pubkey) -> (Pubkey, u8) {
     Pubkey::find_program_address(&[b"stake_pool", slab.as_ref()], program_id)
 }

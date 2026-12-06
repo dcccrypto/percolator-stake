@@ -170,6 +170,11 @@ pub enum StakeError {
     /// resolved market refuses every deposit (`MarketResolved`, 8). Pools without
     /// tranches (every v5 pool the wizard creates) are priced with the growth and never see this.
     PendingCloseoutGrowth = 49,
+    /// authfreeze-d5d3ee7 (Toly `Market.insuranceAuth` is birth-frozen): asset 0's insurance authority and
+    /// operator are FROZEN (wrapper p4_flags bit 4). Bind (19) is refused because the market is already bound
+    /// or its creator froze the birth wallet in place; Rotate (20) / RotateOperator (22) are refused because a
+    /// bound authority can never move again. The wrapper enforces the same rule (wrapper Custom 138).
+    InsuranceAuthorityFrozen = 50,
 }
 
 impl From<StakeError> for ProgramError {
@@ -232,6 +237,7 @@ pub fn error_hint(code: u32) -> &'static str {
         48 => "Multi-asset market not supported — a v5 staking pool can only be created on (InitPool) and bind a single-asset market whose permissionless asset-init fee is 0; on InitPool set the fee to 0 (wrapper tag 59) first; on a bind this cannot be undone for this market",
         46 => "Creator account required — the terminal insurance surplus belongs to the pool creator (pool.admin); pass pool.admin's token account for the pool collateral (S1)",
         49 => "Pending close-out growth — this tranche pool's market holds insurance growth that will be booked to the LP holders at the close, and a tranche deposit cannot be priced with it; tranche deposits are refused while it is pending, and every deposit is refused once the market resolves (D8 / #318)",
+        50 => "Insurance authority frozen — asset 0's insurance authority/operator are frozen (bound to this pool's vault_auth, or the creator froze the birth wallet); they can never be bound, re-bound or rotated again",
         _ => "Unknown error — check the error code and pool state",
     }
 }
