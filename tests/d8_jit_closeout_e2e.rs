@@ -1069,7 +1069,16 @@ fn d8_gate_survives_the_close_slab_tombstone() {
     w.warp(1);
     admin_resolve(&mut w);
     let t = w.slot();
-    assert!(direct_tag41(&mut w, SEED).is_ok());
+    // afr4: an afr4+ wrapper refuses the unsigned direct tag 41 naming vault_auth (ExpectedSigner 6); the budget then
+    // leaves through stake's own signed tag 29, which is all this test needs before CloseSlab (its subject is the
+    // terminal-slot record surviving the tombstone). A pre-afr4 wrapper accepts the direct push, as before.
+    let r = direct_tag41(&mut w, SEED);
+    if custom(&r) == Some(6) {
+        let r = recover_terminal(&mut w, SEED);
+        assert!(r.is_ok(), "stake tag 29 after the refused direct tag 41: {}", logs(&r));
+    } else {
+        assert!(r.is_ok(), "direct tag 41 (pre-afr4 wrapper): {}", logs(&r));
+    }
     let r = close_slab(&mut w);
     assert!(r.is_ok(), "AdminCloseSlab: {}", logs(&r));
     assert_eq!(w.terminal(), WrapperTerminal::Closed);

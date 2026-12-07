@@ -711,6 +711,22 @@ fn third_party_tag41(
     send(&mut w.svm, &payer, &[], ix)
 }
 
+/// afr4 (wrapper #819 round 4): an afr4+ wrapper refuses the unsigned tag 41 naming `vault_auth` (ExpectedSigner 6)
+/// and moves nothing, so the griefing scenarios below are unreachable; `true` then (asserted, scenario stops).
+/// `false` on a pre-afr4 wrapper (the deployed v2.2 one, until the fix ships): the push happened, scenario continues.
+fn third_party_tag41_refused_by_afr4_wrapper(w: &mut World, amount: u64, dest: Pubkey) -> bool {
+    let (d0, wv0) = (token_amount(&w.svm, &dest), token_amount(&w.svm, &w.wrapper_vault));
+    let r = third_party_tag41(w, amount, dest);
+    if custom(&r) == Some(6) {
+        assert_eq!(token_amount(&w.svm, &dest), d0, "afr4: the refused tag 41 moved nothing to the dest");
+        assert_eq!(token_amount(&w.svm, &w.wrapper_vault), wv0, "afr4: nothing left the wrapper vault");
+        eprintln!("afr4: third-party tag 41 naming vault_auth refused (ExpectedSigner 6); scenario unreachable");
+        return true;
+    }
+    assert!(r.is_ok(), "PRE (pre-afr4 wrapper): tag 41 is permissionless into a vault_auth-owned dest: {}", logs(&r));
+    false
+}
+
 /// Stake tag 30, signed by `signer`. `pool_dest` is created owned by the pool PDA.
 fn admin_close_slab(
     w: &mut World,
@@ -1020,12 +1036,13 @@ fn f9_third_party_direct_tag41_is_still_settled_to_creator() {
     };
     admin_resolve(&mut w);
     let vault = w.vault;
-    let r = third_party_tag41(&mut w, BUDGET, vault);
-    assert!(
-        r.is_ok(),
-        "PRE: wrapper tag 41 is permissionless into a vault_auth-owned dest: {}",
-        logs(&r)
-    );
+    if third_party_tag41_refused_by_afr4_wrapper(&mut w, BUDGET, vault) {
+        // The ordinary flow still settles the creator's seed: stake tag 29 (signed CPI).
+        let r = recover_terminal(&mut w, BUDGET, DEFAULT_OPTS);
+        assert!(r.is_ok(), "{}", logs(&r));
+        assert_eq!(token_amount(&w.svm, &w.creator_ata), BUDGET, "afr4: the seed still reaches the creator");
+        return;
+    }
     let p0 = read_pool(&w.svm, &w.pool);
     assert_eq!(token_amount(&w.svm, &w.vault), STAKE + BUDGET);
     assert_eq!(p0.total_pool_value(), Some(STAKE), "PRE: unbooked surplus");
@@ -1050,7 +1067,10 @@ fn f9_stray_vault_auth_payout_is_swept_and_settled() {
     let stray = Pubkey::new_unique();
     let (mint, va) = (w.mint, w.vault_auth);
     set_token_account(&mut w.svm, stray, &mint, &va, 0);
-    assert!(third_party_tag41(&mut w, BUDGET, stray).is_ok());
+    if third_party_tag41_refused_by_afr4_wrapper(&mut w, BUDGET, stray) {
+        assert_eq!(token_amount(&w.svm, &stray), 0, "afr4: nothing stranded in the stray");
+        return;
+    }
     assert_eq!(
         token_amount(&w.svm, &stray),
         BUDGET,
@@ -1520,8 +1540,9 @@ fn closeout_fee_only_admin_close_slab_reserves_only_the_seed() {
     let p0 = read_pool(&w.svm, &w.pool);
     admin_resolve(&mut w);
     let vault = w.vault;
-    let r = third_party_tag41(&mut w, BUDGET, vault);
-    assert!(r.is_ok(), "{}", logs(&r));
+    if third_party_tag41_refused_by_afr4_wrapper(&mut w, BUDGET, vault) {
+        return;
+    }
     let admin = w.admin.insecure_clone();
     let r = admin_close_slab(&mut w, &admin);
     assert!(r.is_ok(), "{}", logs(&r));
