@@ -1,8 +1,10 @@
 //! authfreeze-d5d3ee7 (Khubair decision 3; Toly percolator-lean d5d3ee75 `Market.insuranceAuth` @368 is
-//! birth-frozen). The stake program reads asset 0's FROZEN bit (wrapper p4_flags bit 4, profile +20) and
-//! refuses Bind (19) / Rotate (20) / RotateOperator (22) with `InsuranceAuthorityFrozen` (50) before any
-//! CPI. The cross-program behaviour (the wrapper setting the bit at bind, and refusing on its own) is
-//! tested in percolator-prog `tests/v16_five_program_crosscut.rs` `authfreeze_*`.
+//! birth-frozen). A freeze-aware wrapper's InitMarket births asset 0's insurance authority + operator = the
+//! market's stake `vault_auth` and sets the FROZEN bit (wrapper p4_flags bit 4, profile +20). The stake
+//! program reads the bit and the two keys: InitPool refuses a market frozen to another key (50); Bind on a
+//! frozen market makes no CPI, verifies the keys and records the creator seed once (a second Bind: 50);
+//! Rotate (20) / RotateOperator (22) refuse a frozen market (50) before any CPI. The cross-program behaviour
+//! (real wrapper + real stake) is tested in percolator-prog `tests/v16_five_program_crosscut.rs` `authfreeze_*`.
 
 use percolator_stake::{error::StakeError, state, wrapper_layout as wl};
 use solana_program::program_error::ProgramError;

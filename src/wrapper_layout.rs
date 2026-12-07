@@ -112,9 +112,9 @@ pub const ASSET_INSURANCE_OPERATOR_OFF: usize = 56;
 /// u8/u32/u16 fields and `effective_price_provenance` @18, `lot_exp` @19).
 pub const ASSET_P4_FLAGS_OFF: usize = 20;
 /// authfreeze-d5d3ee7: p4_flags bit 4 = asset 0's insurance authority + operator are FROZEN (wrapper
-/// `constants::P4_FLAG_INSURANCE_AUTH_FROZEN`). Set by the wrapper when tag 65 binds both keys to this
-/// program's `vault_auth` (stake Bind, tag 19) or freezes the birth wallet in place (tag 65 kind 5); never
-/// cleared. Once set the wrapper refuses every tag 65 kind 1/2, so Bind (19) and Rotate (20/22) are dead.
+/// `constants::P4_FLAG_INSURANCE_AUTH_FROZEN`). Set by a freeze-aware wrapper's InitMarket with both keys =
+/// this program's `vault_auth` of the market's pool; never cleared. The wrapper refuses every tag 65 kind 1/2
+/// on asset 0, so Rotate (20/22) are dead and Bind (19) only verifies + records the seed.
 pub const P4_FLAG_INSURANCE_AUTH_FROZEN: u8 = 1 << 4;
 /// `AssetOracleProfileV16.insurance_top_up` within the asset's wrapper region.
 pub const ASSET_INSURANCE_TOP_UP_OFF: usize = 496;

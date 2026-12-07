@@ -692,6 +692,14 @@ fn process_init_pool(
         }
     }
 
+    // authfreeze-d5d3ee7 round 2: a freeze-aware wrapper births asset 0's insurance authority AND
+    // operator = THIS pool's `vault_auth` and FROZEN (wrapper p4_flags bit 4) at InitMarket. A market
+    // frozen to any other key can never be bound to this pool (the wrapper refuses every tag 65 kind 1/2
+    // on asset 0), so a pool on it would be dead (stakers' deposits could never back the insurance):
+    // refuse with `InsuranceAuthorityFrozen` (50) before the pool exists. Unfrozen (pre-freeze) markets
+    // keep the old flow (Bind CPIs the two rotations).
+    refuse_unless_frozen_to(slab, &expected_vault_auth, "InitPool")?;
+
     // InitPool now performs a wrapper UpdateAuthority (tag 32) CPI that rotates
     // marketauth to this pool PDA (see `cpi::cpi_update_authority` below), and that
     // CPI marks the slab/market writable. Require the outer InitPool account
@@ -2335,10 +2343,30 @@ fn refuse_if_insurance_auth_frozen(
     }
     let frozen = state::read_wrapper_insurance_auth_frozen(&slab.try_borrow_data()?);
     if frozen == Some(true) {
-        msg!("{}: asset 0's insurance authority is frozen (bound or wallet-frozen at birth)", what);
+        msg!("{}: asset 0's insurance authority is frozen (bound to vault_auth at market creation)", what);
         return Err(StakeError::InsuranceAuthorityFrozen.into());
     }
     Ok(())
+}
+
+/// authfreeze-d5d3ee7 round 2: on a pinned-layout wrapper market whose asset-0 insurance keys are FROZEN
+/// (wrapper p4_flags bit 4, set by a freeze-aware wrapper's InitMarket), both keys must be `vault_auth`
+/// (this pool's); otherwise `InsuranceAuthorityFrozen` (50). Returns whether the market is frozen. An
+/// unfrozen or unpinned market returns `Ok(false)` (the pre-freeze flow; the wrapper decides). The caller
+/// has already checked that `slab` is owned by the pool's wrapper program.
+fn refuse_unless_frozen_to(slab: &AccountInfo, vault_auth: &Pubkey, what: &str) -> Result<bool, ProgramError> {
+    let data = slab.try_borrow_data()?;
+    if state::read_wrapper_insurance_auth_frozen(&data) != Some(true) {
+        return Ok(false);
+    }
+    let (authority, operator) =
+        state::read_wrapper_asset0_insurance_keys(&data).ok_or(StakeError::UnsupportedWrapperLayout)?;
+    let va = vault_auth.to_bytes();
+    if authority != va || operator != va {
+        msg!("{}: asset 0's insurance authority is frozen to a key that is not this pool's vault_auth", what);
+        return Err(StakeError::InsuranceAuthorityFrozen.into());
+    }
+    Ok(true)
 }
 
 fn process_bind_insurance_authority(
@@ -2362,7 +2390,7 @@ fn process_bind_insurance_authority(
 
     // Read pool and copy out the fields we need so the borrow is released before the CPIs.
     // The pool is written only for a v5 pool (FIRST_LOSS or FEE_ONLY: the seed record below).
-    let (pool_slab, pool_percolator, v5_pool, net_deployed) = {
+    let (pool_slab, pool_percolator, v5_pool, net_deployed, vault_auth_bump_stored, seed_recorded) = {
         let pool_data = pool_pda.try_borrow_data()?;
         let pool = pool_from_data(&pool_data[..])?;
         if pool.is_initialized != 1 {
@@ -2392,6 +2420,8 @@ fn process_bind_insurance_authority(
             pool.is_v5_risk_mode(),
             pool.total_flushed
                 .saturating_sub(pool.total_recovered_from_wrapper),
+            pool.vault_authority_bump,
+            pool.creator_seed_recorded(),
         )
     };
 
@@ -2403,9 +2433,28 @@ fn process_bind_insurance_authority(
     if pool_percolator != percolator_program.key.to_bytes() {
         return Err(StakeError::InvalidPercolatorProgram.into());
     }
-    // authfreeze-d5d3ee7: asset 0's insurance keys are birth-frozen (Toly `Market.insuranceAuth`). Refuse
-    // before any CPI with a clear code; the wrapper enforces the same rule (its Custom 138).
-    refuse_if_insurance_auth_frozen(slab, percolator_program, "BindInsuranceAuthority")?;
+    // authfreeze-d5d3ee7 round 2 (Toly `Market.insuranceAuth` is birth-frozen): a freeze-aware wrapper's
+    // InitMarket already bound asset 0's insurance authority + operator to this pool's `vault_auth` and
+    // FROZE them, so Bind makes NO CPI: it verifies the keys (`vault_auth` from the bump InitPool stored:
+    // one `create_program_address`, no bump search) and records the creator's seed ONCE. A second Bind
+    // is refused (50) so the seed cannot be re-measured later. A market frozen to any other key: 50.
+    let frozen = slab.owner == percolator_program.key
+        && state::read_wrapper_insurance_auth_frozen(&slab.try_borrow_data()?) == Some(true);
+    if frozen {
+        let va = Pubkey::create_program_address(
+            &[b"vault_auth", pool_pda.key.as_ref(), &[vault_auth_bump_stored]],
+            program_id,
+        )
+        .map_err(|_| StakeError::InvalidPda)?;
+        if *vault_auth.key != va {
+            return Err(StakeError::InvalidPda.into());
+        }
+        refuse_unless_frozen_to(slab, &va, "BindInsuranceAuthority")?;
+        if seed_recorded {
+            msg!("BindInsuranceAuthority: already bound (the creator seed is recorded once)");
+            return Err(StakeError::InsuranceAuthorityFrozen.into());
+        }
+    }
 
     // CLOSE-OUT RULE (2026-10-14, every v5 risk mode): record the creator's insurance seed = the
     // creator's OWN money in the fund at the moment the pool takes custody of it (M-1 / M-1b,
@@ -2458,6 +2507,20 @@ fn process_bind_insurance_authority(
         None
     };
 
+    if frozen {
+        if let Some(seed) = creator_seed {
+            let mut pool_data = pool_pda.try_borrow_mut_data()?;
+            let pool = pool_from_data_mut(&mut pool_data[..])?;
+            pool.record_creator_seed(seed);
+            msg!(
+                "BindInsuranceAuthority: born-frozen market; creator seed recorded = {} atoms",
+                pool.creator_seed_atoms()
+            );
+        }
+        return Ok(());
+    }
+
+    // Pre-freeze wrapper (asset 0's insurance keys not frozen at birth): the two rotation CPIs.
     // Derive + verify the vault_auth PDA (the new authority for both CPIs).
     let (expected_vault_auth, vault_auth_bump) =
         state::derive_vault_authority(program_id, pool_pda.key);

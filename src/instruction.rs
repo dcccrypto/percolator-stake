@@ -243,12 +243,13 @@ pub enum StakeInstruction {
     ///   3. `[writable]` Slab / market account (wrapper-owned)
     ///   4. `[]` Percolator program
     ///
-    /// FREEZE (authfreeze-d5d3ee7, Toly `Market.insuranceAuth` birth-frozen): the wrapper accepts the
-    /// two CPIs only because the new key is this market's derived `vault_auth`, and sets asset 0's
-    /// FROZEN bit (p4_flags bit 4) when the second one lands, inside this instruction. A frozen market
-    /// (already bound, or its creator froze the birth wallet with wrapper tag 65 kind 5) is refused here
-    /// with `InsuranceAuthorityFrozen` (50) before any CPI. Send it in the market's creation transaction
-    /// (`InitMarket -> [TopUpInsurance] -> [UpdateFeeSplit] -> InitPool -> BindInsuranceAuthority`).
+    /// FREEZE (authfreeze-d5d3ee7 round 2, Toly `Market.insuranceAuth` birth-frozen): a freeze-aware
+    /// wrapper's InitMarket already bound asset 0's insurance authority + operator to THIS pool's
+    /// `vault_auth` and FROZE them (p4_flags bit 4). On such a market Bind makes NO CPI: it verifies both
+    /// keys equal `vault_auth` (else 50) and records the creator's seed ONCE (a second Bind: 50). Only a
+    /// pre-freeze (unfrozen) market takes the two rotation CPIs below. Send it with InitPool
+    /// (`InitMarket -> [TopUpInsurance as marketauth] -> InitPool -> BindInsuranceAuthority`): the seed is
+    /// the insurance at Bind; after InitPool the creator (no longer `marketauth`) cannot add to it.
     BindInsuranceAuthority,
 
     /// 20: RotateInsuranceAuthority — admin-gated migration/incident primitive
@@ -277,9 +278,9 @@ pub enum StakeInstruction {
     ///   4. `[writable]` Slab / market account (wrapper-owned)
     ///   5. `[]` Percolator program
     ///
-    /// DEAD for every market created by a freeze-aware wrapper (authfreeze-d5d3ee7): a bound market is
-    /// FROZEN, so this is refused with `InsuranceAuthorityFrozen` (50) before the CPI (the wrapper
-    /// refuses it too, Custom 138). Stake migrations upgrade the program in place.
+    /// DEAD for every market created by a freeze-aware wrapper (authfreeze-d5d3ee7): asset 0's insurance
+    /// keys are FROZEN from InitMarket, so this is refused with `InsuranceAuthorityFrozen` (50) before the
+    /// CPI (the wrapper refuses it too, Custom 138). Stake migrations upgrade the program in place.
     RotateInsuranceAuthority,
 
     /// 21: BurnAssetAdmin — irrevocably remove the admin's rotate-back capability.
