@@ -667,6 +667,35 @@ fn direct_tag41(w: &mut World, amount: u64) -> TxResult {
     send(&mut w.svm, &payer, &[], ix)
 }
 
+/// afr4 (wrapper #819 round 4, authfreeze council round 3 vetoes): a wrapper that requires the module key's
+/// signature on tag 41 refuses this UNSIGNED direct settle naming `vault_auth` with ExpectedSigner (6) and moves
+/// nothing: the GH#311 surface (insurance pushed into `pool.vault` unbooked by a third party) no longer exists.
+/// Returns `true` then, after asserting that nothing moved, and the legacy scenario stops there. Returns `false` on
+/// a pre-afr4 wrapper (e.g. the deployed v2.2 6kpg2wi7, which still accepts it until the fix ships), where the push
+/// happened and the legacy scenario continues; stake's close-out booking rule stays as defence in depth.
+fn direct_tag41_refused_by_afr4_wrapper(w: &mut World, amount: u64) -> bool {
+    let (v0, wv0) = (w.vault_balance(), token_amount(&w.svm, &w.wrapper_vault));
+    let r = direct_tag41(w, amount);
+    if custom(&r) == Some(6) {
+        assert_eq!(w.vault_balance(), v0, "afr4: the refused direct tag 41 moved nothing into pool.vault");
+        assert_eq!(token_amount(&w.svm, &w.wrapper_vault), wv0, "afr4: nothing left the wrapper vault");
+        eprintln!("afr4: direct tag 41 naming vault_auth refused (ExpectedSigner 6); GH#311 scenario unreachable");
+        return true;
+    }
+    assert!(r.is_ok(), "direct tag 41 (pre-afr4 wrapper): {}", logs(&r));
+    false
+}
+
+/// afr4: put the scene into "terminal budget released" for tests whose SUBJECT is an account check, not the GH#311
+/// push. On an afr4+ wrapper the direct tag 41 is refused (asserted, nothing moved) and the budget leaves through
+/// stake's own signed tag 29; on a pre-afr4 wrapper the legacy direct push is used, as before.
+fn release_budget(w: &mut World, amount: u64) {
+    if direct_tag41_refused_by_afr4_wrapper(w, amount) {
+        let r = recover_terminal(w, amount);
+        assert!(r.is_ok(), "afr4: stake tag 29 releases the budget: {}", logs(&r));
+    }
+}
+
 /// Stake tag 30 (AdminCloseSlab), the deployed 10-account ABI, admin-signed. Retries: the wrapper
 /// may need more than one CloseSlab call to reach the tombstone.
 fn close_slab(w: &mut World) -> TxResult {
@@ -846,8 +875,9 @@ fn fl_creator_share(w: &World, kind: Kind) -> u64 {
 fn direct41_then_withdraw(kind: Kind) {
     let c = control(kind);
     let (mut w, _alice, bob) = fl_scene(kind);
-    let r = direct_tag41(&mut w, FUND);
-    assert!(r.is_ok(), "direct tag 41: {}", logs(&r));
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, FUND) {
+        return;
+    }
     let u = w.units().unwrap();
     assert_eq!(u.units_stake, 0, "the wrapper burned the stake class");
     assert_eq!(
@@ -914,7 +944,9 @@ fn direct41_everyone_exits_then_tag29(kind: Kind) {
     let ref_left = w.vault_balance();
 
     let (mut w, alice, bob) = fl_scene(kind);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, FUND) {
+        return;
+    }
     let paid = exit_all(&mut w, &bob, Tail::V5) + exit_all(&mut w, &alice, Tail::V5);
     assert_eq!(
         paid, ref_paid,
@@ -969,7 +1001,9 @@ fn gh311_fl_loss_direct_tag41_everyone_exits_then_tag29_forwards_exact_share_for
 fn direct41_then_tag29_matches_control(kind: Kind) {
     let c = control(kind);
     let (mut w, _alice, bob) = fl_scene(kind);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, FUND) {
+        return;
+    }
     let r = recover_terminal(&mut w, 0);
     assert!(
         r.is_ok(),
@@ -1014,7 +1048,9 @@ fn direct41_withdraw_then_tag29(kind: Kind) {
     let _ = bob;
 
     let (mut w, alice, bob) = fl_scene(kind);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, FUND) {
+        return;
+    }
     let _ = exit_all(&mut w, &bob, Tail::V5);
     let r = recover_terminal(&mut w, 0);
     assert!(r.is_ok(), "tag 29: {}", logs(&r));
@@ -1059,7 +1095,9 @@ fn direct41_close_then_tag29(kind: Kind) {
     let ref_tpv = w.tpv();
 
     let (mut w, _alice, _bob) = fl_scene(kind);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, FUND) {
+        return;
+    }
     let r = close_slab(&mut w);
     assert!(r.is_ok(), "AdminCloseSlab: {}", logs(&r));
     assert_eq!(w.terminal(), WrapperTerminal::Closed);
@@ -1117,7 +1155,9 @@ fn gh311_fl_partial_direct_tag41_is_refused_while_tag29_partial_still_pays() {
     let (vault_before, pool_before) = (w.vault_balance(), w.pool().total_returned);
     let r = direct_tag41(&mut w, PARTIAL);
     assert!(r.is_err(), "an unsigned partial tag 41 must be refused");
-    assert!(logs(&r).contains("custom program error: 0x15"), "EngineLockActive (21): {}", logs(&r));
+    // afr4 wrappers refuse ANY unsigned tag 41 naming vault_auth first (ExpectedSigner 6); older ones refuse the
+    // partial amount (EngineLockActive 21).
+    assert!(matches!(custom(&r), Some(6) | Some(21)), "ExpectedSigner (6, afr4) or EngineLockActive (21): {}", logs(&r));
     assert_eq!(w.units().unwrap().creator_paid_to_stake, 0);
     assert_eq!((w.vault_balance(), w.pool().total_returned), (vault_before, pool_before), "the refused call moved nothing");
 }
@@ -1128,7 +1168,9 @@ fn gh311_fl_partial_direct_tag41_is_refused_while_tag29_partial_still_pays() {
 fn gh311_fl_split_withdrawals_book_once() {
     let c = control(Kind::Growth);
     let (mut w, _alice, bob) = fl_scene(Kind::Growth);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, FUND) {
+        return;
+    }
     let lp = token_amount(&w.svm, &bob.lp_ata);
     let before = token_amount(&w.svm, &bob.ata);
     let r = withdraw(&mut w, &bob, lp / 2, Tail::V5);
@@ -1183,7 +1225,7 @@ fn gh311_fl_live_donation_is_not_booked_by_withdraw() {
 #[test]
 fn gh311_fl_withdraw_with_a_wrong_units_account_is_refused() {
     let (mut w, _alice, bob) = fl_scene(Kind::Plain);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    release_budget(&mut w, FUND);
     let before = w.pool();
     let lp = token_amount(&w.svm, &bob.lp_ata);
     let r = withdraw(&mut w, &bob, lp, Tail::V5WrongUnits);
@@ -1198,7 +1240,7 @@ fn gh311_fl_withdraw_with_a_wrong_units_account_is_refused() {
 #[test]
 fn gh311_fl_withdraw_with_a_foreign_market_is_refused() {
     let (mut w, _alice, bob) = fl_scene(Kind::Plain);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    release_budget(&mut w, FUND);
     // A copy of the market at another address, owned by the wrapper.
     let fake = Pubkey::new_unique();
     let acct = w.svm.get_account(&w.market).unwrap();
@@ -1238,7 +1280,9 @@ fn gh311_fo_growth_direct_tag41_then_withdraw_pays_the_control_forged_seed() {
         c.bob_paid
     );
     let (mut w, _alice, bob) = fo_scene(true);
-    assert!(direct_tag41(&mut w, SEED).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, SEED) {
+        return;
+    }
     let paid = exit_all(&mut w, &bob, Tail::Slab);
     assert_eq!(paid, c.bob_paid, "FEE_ONLY: bob gets what the control pays");
     assert_eq!(
@@ -1262,7 +1306,9 @@ fn gh311_fo_growth_direct_tag41_then_withdraw_pays_the_control_forged_seed() {
 fn gh311_fo_direct_tag41_fund_equal_seed_books_nothing_for_stakers() {
     let c = fo_control(false);
     let (mut w, _alice, bob) = fo_scene(false);
-    assert!(direct_tag41(&mut w, SEED).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, SEED) {
+        return;
+    }
     let tpv_before = w.tpv();
     let paid = exit_all(&mut w, &bob, Tail::Slab);
     assert_eq!(paid, c.bob_paid);
@@ -1287,7 +1333,7 @@ fn gh311_fo_direct_tag41_fund_equal_seed_books_nothing_for_stakers() {
 fn gh311_fo_withdraw_without_slab_is_refused() {
     let c = fo_control(true);
     let (mut w, _alice, bob) = fo_scene(true);
-    assert!(direct_tag41(&mut w, SEED).is_ok());
+    release_budget(&mut w, SEED);
     let tpv_before = w.tpv();
     let vault_before = w.vault_balance();
     let lp = token_amount(&w.svm, &bob.lp_ata);
@@ -1326,7 +1372,9 @@ fn gh311_fo_withdraw_without_slab_is_refused() {
 fn direct41_close_then_withdraw(kind: Kind) {
     let c = control(kind);
     let (mut w, _alice, bob) = fl_scene(kind);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, FUND) {
+        return;
+    }
     let r = close_slab(&mut w);
     assert!(r.is_ok(), "AdminCloseSlab: {}", logs(&r));
     assert_eq!(w.terminal(), WrapperTerminal::Closed);
@@ -1389,7 +1437,7 @@ fn gh309_fl_loss_direct_tag41_close_slab_then_withdraw_pays_the_control_forged_l
 #[test]
 fn gh309_fl_tombstone_withdraw_with_a_wrong_units_account_is_refused() {
     let (mut w, _alice, bob) = fl_scene(Kind::Loss);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    release_budget(&mut w, FUND);
     assert!(close_slab(&mut w).is_ok());
     assert_eq!(w.terminal(), WrapperTerminal::Closed);
     let before = w.pool();
@@ -1406,7 +1454,7 @@ fn gh309_fl_tombstone_withdraw_with_a_wrong_units_account_is_refused() {
 #[test]
 fn gh309_fl_tombstone_withdraw_with_a_foreign_owned_units_ledger_is_refused() {
     let (mut w, _alice, bob) = fl_scene(Kind::Loss);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    release_budget(&mut w, FUND);
     assert!(close_slab(&mut w).is_ok());
     let mut acct = w.svm.get_account(&w.units).unwrap();
     acct.owner = Pubkey::new_unique();
@@ -1423,7 +1471,9 @@ fn gh309_fl_tombstone_withdraw_with_a_foreign_owned_units_ledger_is_refused() {
 fn gh309_fo_growth_direct_tag41_close_slab_then_withdraw_pays_the_control_forged_seed() {
     let c = fo_control(true);
     let (mut w, _alice, bob) = fo_scene(true);
-    assert!(direct_tag41(&mut w, SEED).is_ok());
+    if direct_tag41_refused_by_afr4_wrapper(&mut w, SEED) {
+        return;
+    }
     let r = close_slab(&mut w);
     assert!(r.is_ok(), "AdminCloseSlab: {}", logs(&r));
     assert_eq!(w.terminal(), WrapperTerminal::Closed);
@@ -1441,7 +1491,7 @@ fn gh309_fo_growth_direct_tag41_close_slab_then_withdraw_pays_the_control_forged
 #[test]
 fn gh309_fl_tombstone_withdraw_with_a_copied_units_ledger_is_refused() {
     let (mut w, _alice, bob) = fl_scene(Kind::Loss);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    release_budget(&mut w, FUND);
     assert!(close_slab(&mut w).is_ok());
     let copy = Pubkey::new_unique();
     let acct = w.svm.get_account(&w.units).unwrap();
@@ -1461,7 +1511,7 @@ fn gh309_fl_tombstone_withdraw_with_a_copied_units_ledger_is_refused() {
 #[test]
 fn gh309_fl_tombstone_withdraw_with_an_uncreated_ledger_after_a_flush_is_refused() {
     let (mut w, _alice, bob) = fl_scene(Kind::Loss);
-    assert!(direct_tag41(&mut w, FUND).is_ok());
+    release_budget(&mut w, FUND);
     assert!(close_slab(&mut w).is_ok());
     assert!(w.pool().total_flushed > 0, "PIN: the scene flushed principal");
     let units = w.units;
@@ -1480,4 +1530,30 @@ fn gh309_fl_tombstone_withdraw_with_an_uncreated_ledger_after_a_flush_is_refused
     let lp = token_amount(&w.svm, &bob.lp_ata);
     let r = withdraw(&mut w, &bob, lp, Tail::V5);
     assert_eq!(custom(&r), Some(E_INSURANCE_UNITS_INVALID), "{}", logs(&r));
+}
+
+/// afr4 (wrapper #819 round 4): against a wrapper that requires the module key's signature, a third party's direct
+/// tag 41 is refused for every scene, and the ordinary flow that follows (stake tag 29, then the stakers exit) pays
+/// EXACTLY the tag-29-first control: the attempt changes nothing. FIRST_LOSS Plain/Growth/Loss and FEE_ONLY with and
+/// without growth. Needs an afr4+ wrapper (`GH311_WRAPPER_SO` / `../percolator-prog`).
+#[test]
+fn afr4_direct_tag41_refused_then_tag29_flow_matches_the_control() {
+    for kind in [Kind::Plain, Kind::Growth, Kind::Loss] {
+        let c = control(kind);
+        let (mut w, _alice, bob) = fl_scene(kind);
+        assert!(direct_tag41_refused_by_afr4_wrapper(&mut w, FUND), "{kind:?}: needs an afr4+ wrapper");
+        let r = recover_terminal(&mut w, FUND);
+        assert!(r.is_ok(), "{kind:?}: tag 29 after the refused attempt: {}", logs(&r));
+        let paid = exit_all(&mut w, &bob, Tail::V5);
+        assert_eq!(outcome(&w, paid), c, "{kind:?}: refused attempt -> tag 29 -> withdraw == control");
+    }
+    for growth in [false, true] {
+        let c = fo_control(growth);
+        let (mut w, _alice, bob) = fo_scene(growth);
+        assert!(direct_tag41_refused_by_afr4_wrapper(&mut w, SEED), "FEE_ONLY growth={growth}: needs an afr4+ wrapper");
+        let r = recover_terminal(&mut w, SEED);
+        assert!(r.is_ok(), "FEE_ONLY growth={growth}: tag 29: {}", logs(&r));
+        let paid = exit_all(&mut w, &bob, Tail::Slab);
+        assert_eq!(outcome(&w, paid), c, "FEE_ONLY growth={growth}: refused attempt -> tag 29 -> withdraw == control");
+    }
 }

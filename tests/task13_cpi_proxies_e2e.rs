@@ -931,8 +931,9 @@ fn tag51_backing_fee_direct_dies_after_bind_and_proxy_restores_it() {
     const POST_FEE_BPS: u16 = 25;
     const POST_INS_SHARE: u16 = 3_000;
 
-    // 2. CONTROL: direct call works while admin still holds insurance_authority.
-    send(
+    // 2. authfreeze r3: a freeze-aware wrapper's InitMarket births asset 0's insurance_authority = vault_auth
+    //    (frozen), so the creator can NEVER call tag 51 directly, not even before the pool exists.
+    let err = send(
         &mut e.svm,
         &e.payer,
         &[&e.admin],
@@ -945,15 +946,11 @@ fn tag51_backing_fee_direct_dies_after_bind_and_proxy_restores_it() {
             PRE_INS_SHARE,
         ),
     )
-    .expect(
-        "PRE-BIND CONTROL: direct UpdateBackingFeePolicy must succeed while admin is \
-         asset 0's insurance_authority",
-    );
-    assert_eq!(
-        read_u16_at(&e.svm, &market, OFF_BACKING_TRADE_FEE_BPS_LONG),
-        PRE_FEE_BPS,
-        "control call must actually have written the backing fee"
-    );
+    .expect_err("born frozen: the creator is not asset 0's insurance_authority, even before InitPool");
+    assert_custom_err(&err, WRAPPER_ERR_UNAUTHORIZED, "direct tag 51 by the creator on a born-frozen market");
+    assert_eq!(read_u16_at(&e.svm, &market, OFF_BACKING_TRADE_FEE_BPS_LONG), 0, "nothing written");
+    // (The proxy below is the only way to set it; PRE_FEE_BPS is what the rejected call tried.)
+    let _ = PRE_FEE_BPS;
 
     // 3. real InitPool + real BindInsuranceAuthority — the authority genuinely moves.
     let s = run_init_pool(
@@ -991,7 +988,7 @@ fn tag51_backing_fee_direct_dies_after_bind_and_proxy_restores_it() {
     eprintln!("tag51 direct-call-after-bind rejected with: {err:?}");
     assert_eq!(
         read_u16_at(&e.svm, &market, OFF_BACKING_TRADE_FEE_BPS_LONG),
-        PRE_FEE_BPS,
+        0,
         "the rejected direct call must not have mutated the backing fee"
     );
 
@@ -1151,12 +1148,12 @@ fn tag55_trade_fee_direct_dies_after_bind_and_proxy_restores_it() {
 // ORDERING, AUTHORITY, AND BINDING NEGATIVES
 // ════════════════════════════════════════════════════════════════════════════
 
-/// The Group B proxies RESTORE a capability rather than transfer one: before
-/// `BindInsuranceAuthority`, `vault_auth` is not yet `insurance_authority`, so
-/// the proxy cannot work and the human admin does not need it. This pins that
-/// ordering so nobody "fixes" the proxy to work pre-bind by weakening a check.
+/// authfreeze r3 (born-frozen markets): the Group B proxies used to RESTORE a capability after Bind moved
+/// asset 0's insurance_authority to `vault_auth`. A freeze-aware wrapper's InitMarket births `vault_auth` as that
+/// authority, so the proxy works as soon as the pool exists, before Bind (which now only verifies the keys and
+/// records the creator seed). Pins that the pre-Bind proxy reaches the wrapper and writes the value.
 #[test]
-fn group_b_proxy_fails_before_bind_because_vault_auth_is_not_yet_the_authority() {
+fn group_b_proxy_works_before_bind_on_a_born_frozen_market() {
     let Some(mut e) = env() else { return };
 
     let (market, mint) = build_live_market_v17(
@@ -1177,8 +1174,7 @@ fn group_b_proxy_fails_before_bind_because_vault_auth_is_not_yet_the_authority()
         mint,
     );
     // NOTE: BindInsuranceAuthority deliberately NOT called.
-
-    let err = send(
+    send(
         &mut e.svm,
         &e.payer,
         &[&e.admin],
@@ -1192,24 +1188,8 @@ fn group_b_proxy_fails_before_bind_because_vault_auth_is_not_yet_the_authority()
             encode_proxy_backing_fee(0, 25, 3_000),
         ),
     )
-    .expect_err(
-        "before BindInsuranceAuthority, vault_auth is NOT asset 0's insurance_authority, \
-         so the wrapper must reject the proxied CPI",
-    );
-    eprintln!("group-B proxy before bind rejected with: {err:?}");
-    // The WRAPPER refuses (stake's own checks all pass — the pool and vault_auth
-    // are genuine); this is what "restores rather than transfers" looks like.
-    assert_custom_err(
-        &err,
-        WRAPPER_ERR_UNAUTHORIZED,
-        "pre-bind group-B proxy must be refused by the WRAPPER's authority gate",
-    );
-
-    assert_eq!(
-        read_u16_at(&e.svm, &market, OFF_BACKING_TRADE_FEE_BPS_LONG),
-        0,
-        "a rejected pre-bind proxy must leave the backing fee untouched"
-    );
+    .expect("born frozen: vault_auth is asset 0's insurance_authority from InitMarket, so the proxy works pre-Bind");
+    assert_eq!(read_u16_at(&e.svm, &market, OFF_BACKING_TRADE_FEE_BPS_LONG), 25, "proxied value written");
 }
 
 /// Authority model: all four proxies are gated on `pool.admin`, mirroring

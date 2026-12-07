@@ -1081,11 +1081,12 @@ fn closeout_first_loss_bind_records_seed_from_real_wrapper() {
     let p = w.pool();
     assert!(p.creator_seed_recorded());
     assert_eq!(p.creator_seed_atoms(), SEED);
+    // authfreeze r3: born-frozen market, so every repeat Bind is refused by stake with 50 (seed recorded once),
+    // read-only or writable pool, before any CPI.
     let r = bind(&mut w, false);
-    assert_eq!(custom(&r), Some(16), "{}", logs(&r));
+    assert_eq!(custom(&r), Some(50), "{}", logs(&r));
     let r = bind(&mut w, true);
-    assert!(r.is_err(), "already bound: the wrapper refuses");
-    assert_ne!(custom(&r), Some(16));
+    assert_eq!(custom(&r), Some(50), "already bound: {}", logs(&r));
     assert_eq!(w.pool().creator_seed_atoms(), SEED, "record unchanged");
 }
 

@@ -47,7 +47,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 const WRAPPER_MAINNET: &str = "ESa89R5Es3rJ5mnwGybVRG1GrNt9etP11Z5V2QWD4edv";
-const STAKE_ID: &str = "9tbLt8fs1C7cJRXAyiGY7Ub88AT7MLWpxLqFNVCkqzA6";
+// authfreeze r3 (afr3): mount stake at its declare_id = the wrapper's pinned STAKE_PROGRAM_ID (devnet). A freeze-aware
+// wrapper births asset 0's insurance keys = vault_auth under THAT id, so stake mounted elsewhere sees a market frozen
+// to a foreign key (InitPool 50). Was the scratch id 9tbLt8fs1C7cJRXAyiGY7Ub88AT7MLWpxLqFNVCkqzA6.
+const STAKE_ID: &str = "7JrgAUHi4PxaRv5JKHoGAxodDFbozYexpERei66Xgq4V";
 const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const MARKET_LEN_V17_CAP1: usize = 4107; // same v2.2 cap-1 market (592 + 790 + 2725) as poc_ah3_senior_recovery_snipe.rs
@@ -493,6 +496,16 @@ fn world_untranched() -> World {
     svm.airdrop(&admin.pubkey(), 10_000_000_000).unwrap();
 
     let (market, mint) = build_live_market_v17(&mut svm, wrapper_id, token_program, &admin, &payer);
+    // authfreeze r3: stake InitTradingPool refuses a born-frozen market (50): a trading pool would occupy the PDA
+    // whose vault_auth the market's asset-0 insurance is frozen to. This suite's subject is the tranche maths of a
+    // mode-1 pool, so it plants the PRE-FREEZE market state (p4 bit 4 cleared) in which trading pools exist.
+    {
+        use percolator_stake::wrapper_layout::{ASSET0_P4_FLAGS_OFF, P4_FLAG_INSURANCE_AUTH_FROZEN};
+        let mut m = svm.get_account(&market).unwrap();
+        assert!(m.data[ASSET0_P4_FLAGS_OFF] & P4_FLAG_INSURANCE_AUTH_FROZEN != 0, "born frozen");
+        m.data[ASSET0_P4_FLAGS_OFF] &= !P4_FLAG_INSURANCE_AUTH_FROZEN;
+        svm.set_account(market, m).unwrap();
+    }
     let (pool_pda, _) = derive_pool_pda(&stake_id, &market);
     let (vault_auth, _) = derive_vault_authority(&stake_id, &pool_pda);
     let lp_mint = Pubkey::new_unique();

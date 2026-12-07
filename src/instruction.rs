@@ -242,6 +242,14 @@ pub enum StakeInstruction {
     ///   2. `[]` Vault authority PDA (the new authority; signed via CPI)
     ///   3. `[writable]` Slab / market account (wrapper-owned)
     ///   4. `[]` Percolator program
+    ///
+    /// FREEZE (authfreeze-d5d3ee7 round 2, Toly `Market.insuranceAuth` birth-frozen): a freeze-aware
+    /// wrapper's InitMarket already bound asset 0's insurance authority + operator to THIS pool's
+    /// `vault_auth` and FROZE them (p4_flags bit 4). On such a market Bind makes NO CPI: it verifies both
+    /// keys equal `vault_auth` (else 50) and records the creator's seed ONCE (a second Bind: 50). Only a
+    /// pre-freeze (unfrozen) market takes the two rotation CPIs below. Send it with InitPool
+    /// (`InitMarket -> [TopUpInsurance as marketauth] -> InitPool -> BindInsuranceAuthority`): the seed is
+    /// the insurance at Bind; after InitPool the creator (no longer `marketauth`) cannot add to it.
     BindInsuranceAuthority,
 
     /// 20: RotateInsuranceAuthority — admin-gated migration/incident primitive
@@ -269,6 +277,10 @@ pub enum StakeInstruction {
     ///   3. `[signer]` New target authority (the successor; co-signs the outer tx)
     ///   4. `[writable]` Slab / market account (wrapper-owned)
     ///   5. `[]` Percolator program
+    ///
+    /// DEAD for every market created by a freeze-aware wrapper (authfreeze-d5d3ee7): asset 0's insurance
+    /// keys are FROZEN from InitMarket, so this is refused with `InsuranceAuthorityFrozen` (50) before the
+    /// CPI (the wrapper refuses it too, Custom 138). Stake migrations upgrade the program in place.
     RotateInsuranceAuthority,
 
     /// 21: BurnAssetAdmin — irrevocably remove the admin's rotate-back capability.
@@ -321,6 +333,8 @@ pub enum StakeInstruction {
     ///   3. `[signer]` New target operator (co-signs the outer tx)
     ///   4. `[writable]` Slab / market account (wrapper-owned)
     ///   5. `[]` Percolator program
+    ///
+    /// DEAD for every market created by a freeze-aware wrapper (authfreeze-d5d3ee7): see tag 20.
     RotateInsuranceOperator,
 
     /// 23: RecoverFlushedInsurance — PDA-signed permissionless recovery of
@@ -424,6 +438,11 @@ pub enum StakeInstruction {
     /// their SPL owner: owner = vault_auth -> the stray to sweep; owner = `pool.admin` -> the
     /// creator's account, REQUIRED (`CreatorAccountRequired`, 46) whenever the settlement owes the
     /// creator something (`min(surplus, seed - forwarded) > 0`). Clients should always pass it.
+    /// afr4: FEE_ONLY also accepts, in any of the first three tail positions, the wrapper's
+    /// `InsuranceUnitsV20` PDA (`["ins_units", market]`): REQUIRED in practice once the market is
+    /// unitised (anyone may run wrapper tag 116 while Live), because wrapper tag 41 then needs the
+    /// ledger and an unsigned third-party settle naming vault_auth is refused (wrapper #819 r4).
+    /// An uncreated PDA is ignored. It changes only which tag-41 CPI is used, not the split.
     RecoverTerminalInsurance { amount: u64 },
 
     /// 30: AdminCloseSlab — F-9. CPI proxy for the wrapper's CloseSlab (tag 13).

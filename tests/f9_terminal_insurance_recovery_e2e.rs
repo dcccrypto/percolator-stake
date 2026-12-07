@@ -74,6 +74,8 @@ const E_NOTHING_TO_RECOVER: u32 = 31;
 const E_UNSUPPORTED_WRAPPER_LAYOUT: u32 = 32;
 const E_CREATOR_ACCOUNT_REQUIRED: u32 = 46;
 const E_INSURANCE_CUSTODY_NOT_BOUND: u32 = 47;
+/// authfreeze: `StakeError::InsuranceAuthorityFrozen`.
+const E_INSURANCE_AUTHORITY_FROZEN: u32 = 50;
 const E_MULTI_ASSET_NOT_SUPPORTED: u32 = 48;
 const E_INSURANCE_READINGS_DIVERGED: u32 = 44;
 /// FEE_ONLY growth-plan reading: the engine `insurance` balance in a market account (pinned
@@ -709,6 +711,22 @@ fn third_party_tag41(
     send(&mut w.svm, &payer, &[], ix)
 }
 
+/// afr4 (wrapper #819 round 4): an afr4+ wrapper refuses the unsigned tag 41 naming `vault_auth` (ExpectedSigner 6)
+/// and moves nothing, so the griefing scenarios below are unreachable; `true` then (asserted, scenario stops).
+/// `false` on a pre-afr4 wrapper (the deployed v2.2 one, until the fix ships): the push happened, scenario continues.
+fn third_party_tag41_refused_by_afr4_wrapper(w: &mut World, amount: u64, dest: Pubkey) -> bool {
+    let (d0, wv0) = (token_amount(&w.svm, &dest), token_amount(&w.svm, &w.wrapper_vault));
+    let r = third_party_tag41(w, amount, dest);
+    if custom(&r) == Some(6) {
+        assert_eq!(token_amount(&w.svm, &dest), d0, "afr4: the refused tag 41 moved nothing to the dest");
+        assert_eq!(token_amount(&w.svm, &w.wrapper_vault), wv0, "afr4: nothing left the wrapper vault");
+        eprintln!("afr4: third-party tag 41 naming vault_auth refused (ExpectedSigner 6); scenario unreachable");
+        return true;
+    }
+    assert!(r.is_ok(), "PRE (pre-afr4 wrapper): tag 41 is permissionless into a vault_auth-owned dest: {}", logs(&r));
+    false
+}
+
 /// Stake tag 30, signed by `signer`. `pool_dest` is created owned by the pool PDA.
 fn admin_close_slab(
     w: &mut World,
@@ -1030,12 +1048,13 @@ fn f9_third_party_direct_tag41_is_still_settled_to_creator() {
     };
     admin_resolve(&mut w);
     let vault = w.vault;
-    let r = third_party_tag41(&mut w, BUDGET, vault);
-    assert!(
-        r.is_ok(),
-        "PRE: wrapper tag 41 is permissionless into a vault_auth-owned dest: {}",
-        logs(&r)
-    );
+    if third_party_tag41_refused_by_afr4_wrapper(&mut w, BUDGET, vault) {
+        // The ordinary flow still settles the creator's seed: stake tag 29 (signed CPI).
+        let r = recover_terminal(&mut w, BUDGET, DEFAULT_OPTS);
+        assert!(r.is_ok(), "{}", logs(&r));
+        assert_eq!(token_amount(&w.svm, &w.creator_ata), BUDGET, "afr4: the seed still reaches the creator");
+        return;
+    }
     let p0 = read_pool(&w.svm, &w.pool);
     assert_eq!(token_amount(&w.svm, &w.vault), STAKE + BUDGET);
     assert_eq!(p0.total_pool_value(), Some(STAKE), "PRE: unbooked surplus");
@@ -1060,7 +1079,10 @@ fn f9_stray_vault_auth_payout_is_swept_and_settled() {
     let stray = Pubkey::new_unique();
     let (mint, va) = (w.mint, w.vault_auth);
     set_token_account(&mut w.svm, stray, &mint, &va, 0);
-    assert!(third_party_tag41(&mut w, BUDGET, stray).is_ok());
+    if third_party_tag41_refused_by_afr4_wrapper(&mut w, BUDGET, stray) {
+        assert_eq!(token_amount(&w.svm, &stray), 0, "afr4: nothing stranded in the stray");
+        return;
+    }
     assert_eq!(
         token_amount(&w.svm, &stray),
         BUDGET,
@@ -1355,11 +1377,12 @@ fn f9_fee_only_bind_records_creator_seed_from_real_wrapper() {
     let raw = u128::from_le_bytes(m.data[MARKET_INSURANCE_OFF..MARKET_INSURANCE_OFF + 16].try_into().unwrap());
     assert_eq!(raw, BUDGET as u128, "PIN: engine insurance at byte 941 on the real wrapper");
     assert_eq!(read_pool(&w.svm, &w.pool).creator_seed_atoms(), BUDGET);
+    // authfreeze r3: the market is born frozen to vault_auth, so the first Bind recorded the seed and every repeat
+    // Bind is refused with 50 (the seed is recorded once), whether the pool is passed read-only or writable.
     let r = bind_again(&mut w, false);
-    assert_eq!(custom(&r), Some(E_INVALID_ACCOUNT), "{}", logs(&r));
+    assert_eq!(custom(&r), Some(E_INSURANCE_AUTHORITY_FROZEN), "{}", logs(&r));
     let r = bind_again(&mut w, true);
-    assert!(r.is_err());
-    assert_ne!(custom(&r), Some(E_INVALID_ACCOUNT), "{}", logs(&r));
+    assert_eq!(custom(&r), Some(E_INSURANCE_AUTHORITY_FROZEN), "{}", logs(&r));
     assert_eq!(read_pool(&w.svm, &w.pool).creator_seed_atoms(), BUDGET);
 }
 
@@ -1529,8 +1552,9 @@ fn closeout_fee_only_admin_close_slab_reserves_only_the_seed() {
     let p0 = read_pool(&w.svm, &w.pool);
     admin_resolve(&mut w);
     let vault = w.vault;
-    let r = third_party_tag41(&mut w, BUDGET, vault);
-    assert!(r.is_ok(), "{}", logs(&r));
+    if third_party_tag41_refused_by_afr4_wrapper(&mut w, BUDGET, vault) {
+        return;
+    }
     let admin = w.admin.insecure_clone();
     let r = admin_close_slab(&mut w, &admin);
     assert!(r.is_ok(), "{}", logs(&r));
@@ -1634,48 +1658,31 @@ fn custody(w: &World) -> ([u8; 32], [u8; 32]) {
         .expect("pinned market")
 }
 
-/// M-2 on the real wrapper (FEE_ONLY, Live, not burned):
-///   * PIN: after the bind, asset 0's insurance authority (1422) and operator (1454) are vault_auth.
-///   * Tag 22 (operator back to the creator) with a read-only pool: 16, nothing moves.
-///   * Tag 22 writable: the operator is the creator's again AND the seed record is cleared.
-///   * BurnAssetAdmin now refuses with 47 (custody not bound); nothing burned.
-///   * Tag 20 (authority back) also clears; a re-bind (tag 19) records a fresh seed and restores
-///     custody; then the burn succeeds.
-///
-/// NEGATIVE CONTROL: on 8291e92 the record survives tag 22 (stale seed) and the burn succeeds
-/// with the operator on the creator.
+/// M-2 on the real wrapper (FEE_ONLY, Live, not burned), authfreeze r3 (born-frozen market):
+///   * PIN: asset 0's insurance authority and operator are vault_auth (born so at InitMarket; Bind verified it).
+///   * Tag 22 (operator back to the creator) and tag 20 (authority back) are refused, read-only or writable pool:
+///     nothing moves and the seed record stays (the pre-freeze "rotate back clears the seed" path cannot run: a
+///     freeze-aware wrapper refuses asset-0 kinds 1/2 with 138 whatever the caller).
+///   * BurnAssetAdmin succeeds (custody is bound from birth).
 #[test]
 fn closeout_m2_rotate_back_clears_seed_and_burn_requires_custody() {
     let Some(mut w) = world("closeout_m2_rotate_back_clears_seed_and_burn_requires_custody") else {
         return;
     };
     let va = w.vault_auth.to_bytes();
-    let me = w.admin.pubkey().to_bytes();
-    assert_eq!(custody(&w), (va, va), "PIN: authority @1422 and operator @1454 = vault_auth");
+    assert_eq!(custody(&w), (va, va), "PIN: authority and operator = vault_auth");
     assert_eq!(read_pool(&w.svm, &w.pool).creator_seed_atoms(), BUDGET);
-    let r = rotate(&mut w, 22, false);
-    assert_eq!(custom(&r), Some(E_INVALID_ACCOUNT), "read-only v5 pool: {}", logs(&r));
-    assert_eq!(custody(&w), (va, va));
-    let r = rotate(&mut w, 22, true);
-    assert!(r.is_ok(), "tag 22: {}", logs(&r));
-    assert_eq!(custody(&w), (va, me), "operator back with the creator");
-    let p = read_pool(&w.svm, &w.pool);
-    assert!(!p.creator_seed_recorded(), "seed record cleared");
-    assert_eq!(p.creator_seed_atoms(), 0);
-    let r = burn(&mut w);
-    assert_eq!(custom(&r), Some(E_INSURANCE_CUSTODY_NOT_BOUND), "{}", logs(&r));
-    assert!(!read_pool(&w.svm, &w.pool).asset_admin_burned());
-    let r = rotate(&mut w, 20, true);
-    assert!(r.is_ok(), "tag 20: {}", logs(&r));
-    assert_eq!(custody(&w), (me, me));
-    let r = burn(&mut w);
-    assert_eq!(custom(&r), Some(E_INSURANCE_CUSTODY_NOT_BOUND), "{}", logs(&r));
-    let r = bind_again(&mut w, true);
-    assert!(r.is_ok(), "re-bind: {}", logs(&r));
-    assert_eq!(custody(&w), (va, va));
-    let p = read_pool(&w.svm, &w.pool);
-    assert!(p.creator_seed_recorded());
-    assert_eq!(p.creator_seed_atoms(), BUDGET, "fresh seed at the re-bind");
+    for (tag, writable) in [(22u8, false), (22, true), (20, false), (20, true)] {
+        let r = rotate(&mut w, tag, writable);
+        assert!(r.is_err(), "tag {tag} (pool writable={writable}) on a born-frozen market must be refused");
+        if writable {
+            assert_eq!(custom(&r), Some(E_INSURANCE_AUTHORITY_FROZEN), "tag {tag}: {}", logs(&r));
+        }
+        assert_eq!(custody(&w), (va, va), "custody never moves");
+        let p = read_pool(&w.svm, &w.pool);
+        assert!(p.creator_seed_recorded(), "seed record kept");
+        assert_eq!(p.creator_seed_atoms(), BUDGET);
+    }
     let r = burn(&mut w);
     assert!(r.is_ok(), "burn with custody bound: {}", logs(&r));
     assert!(read_pool(&w.svm, &w.pool).asset_admin_burned());
@@ -1730,11 +1737,12 @@ fn closeout_m1b_multi_asset_bind_refused_forged() {
     let off = percolator_stake::wrapper_layout::MARKET_MAX_MARKET_SLOTS_OFF;
     let d = w.svm.get_account(&w.market).unwrap().data;
     assert_eq!(u32::from_le_bytes(d[off..off + 4].try_into().unwrap()), 1, "PIN @626");
-    let me = w.admin.pubkey().to_bytes();
+    // authfreeze r3: custody is vault_auth from InitMarket (born frozen), before any Bind.
+    let va = w.vault_auth.to_bytes();
     market_wr(&mut w, off, &2u32.to_le_bytes());
     let r = bind_again(&mut w, true);
     assert_eq!(custom(&r), Some(E_MULTI_ASSET_NOT_SUPPORTED), "{}", logs(&r));
-    assert_eq!(custody(&w), (me, me), "custody unchanged");
+    assert_eq!(custody(&w), (va, va), "custody unchanged");
     assert!(!read_pool(&w.svm, &w.pool).creator_seed_recorded());
     market_wr(&mut w, off, &1u32.to_le_bytes());
     let r = bind_again(&mut w, true);
@@ -2295,6 +2303,66 @@ proptest::proptest! {
         proptest::prop_assert_eq!(p1.total_pool_value().unwrap(), pv0 - total);
         proptest::prop_assert_eq!(untouchable(&w), u0);
     }
+}
+
+/// afr4 (wrapper #819 round 4 + this stake fix): a UNITISED FEE_ONLY market. Anyone may run wrapper tag 116
+/// (InitInsuranceUnits) while Live; after that wrapper tag 41 requires the units ledger. Stake tag 29's FEE_ONLY path
+/// used the units-less CPI, so the wrapper refused it (116) for ever, and the only exit was a third party's UNSIGNED
+/// tag 41 naming vault_auth, which wrapper round 4 refuses. Now the ledger PDA rides in the FEE_ONLY tail and tag 29
+/// settles: the creator's seed is forwarded and the wrapper's budget is emptied.
+#[test]
+fn afr4_fee_only_unitised_market_tag29_passes_the_units_ledger() {
+    let Some(mut w) = world("afr4_fee_only_unitised_market_tag29_passes_the_units_ledger") else {
+        return;
+    };
+    let units = percolator_stake::state::derive_wrapper_ins_units(&w.wrapper_id, &w.market).0;
+    // A third party unitises the Live market (wrapper tag 116 needs only a payer).
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let r = send(
+        &mut w.svm,
+        &stranger,
+        &[],
+        Instruction {
+            program_id: w.wrapper_id,
+            accounts: vec![
+                AccountMeta::new(stranger.pubkey(), true),
+                AccountMeta::new(w.market, false),
+                AccountMeta::new(units, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            data: vec![116],
+        },
+    );
+    assert!(r.is_ok(), "third-party wrapper tag 116: {}", logs(&r));
+    assert_eq!(w.svm.get_account(&units).map(|a| a.owner), Some(w.wrapper_id), "units ledger created");
+    admin_resolve(&mut w);
+    // Without the ledger (the pre-afr4 FEE_ONLY tail) the wrapper refuses the CPI.
+    let r = recover_terminal(&mut w, BUDGET, DEFAULT_OPTS);
+    assert!(r.is_err(), "units-less tag 29 on a unitised market");
+    // With the ledger in the tail (here after the creator account), tag 29 settles.
+    let caller = Pubkey::new_unique();
+    let accounts = vec![
+        AccountMeta::new_readonly(caller, false),
+        AccountMeta::new(w.pool, false),
+        AccountMeta::new(w.vault, false),
+        AccountMeta::new_readonly(w.vault_auth, false),
+        AccountMeta::new(w.market, false),
+        AccountMeta::new(w.wrapper_vault, false),
+        AccountMeta::new_readonly(w.wrapper_vault_auth, false),
+        AccountMeta::new_readonly(Pubkey::from_str(TOKEN_PROGRAM).unwrap(), false),
+        AccountMeta::new_readonly(w.wrapper_id, false),
+        AccountMeta::new(w.creator_ata, false),
+        AccountMeta::new(units, false),
+    ];
+    let mut data = vec![29u8];
+    data.extend_from_slice(&BUDGET.to_le_bytes());
+    let payer = w.payer.insecure_clone();
+    let r = send(&mut w.svm, &payer, &[], Instruction { program_id: w.stake_id, accounts, data });
+    assert!(r.is_ok(), "afr4: FEE_ONLY tag 29 with the units ledger: {}", logs(&r));
+    assert_eq!(token_amount(&w.svm, &w.creator_ata), BUDGET, "the creator's seed is forwarded");
+    let p = read_pool(&w.svm, &w.pool);
+    assert_eq!(token_amount(&w.svm, &w.vault), p.total_pool_value().unwrap(), "vault == books");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
