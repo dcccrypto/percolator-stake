@@ -2292,3 +2292,63 @@ proptest::proptest! {
         proptest::prop_assert_eq!(untouchable(&w), u0);
     }
 }
+
+/// afr4 (wrapper #819 round 4 + this stake fix): a UNITISED FEE_ONLY market. Anyone may run wrapper tag 116
+/// (InitInsuranceUnits) while Live; after that wrapper tag 41 requires the units ledger. Stake tag 29's FEE_ONLY path
+/// used the units-less CPI, so the wrapper refused it (116) for ever, and the only exit was a third party's UNSIGNED
+/// tag 41 naming vault_auth, which wrapper round 4 refuses. Now the ledger PDA rides in the FEE_ONLY tail and tag 29
+/// settles: the creator's seed is forwarded and the wrapper's budget is emptied.
+#[test]
+fn afr4_fee_only_unitised_market_tag29_passes_the_units_ledger() {
+    let Some(mut w) = world("afr4_fee_only_unitised_market_tag29_passes_the_units_ledger") else {
+        return;
+    };
+    let units = percolator_stake::state::derive_wrapper_ins_units(&w.wrapper_id, &w.market).0;
+    // A third party unitises the Live market (wrapper tag 116 needs only a payer).
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let r = send(
+        &mut w.svm,
+        &stranger,
+        &[],
+        Instruction {
+            program_id: w.wrapper_id,
+            accounts: vec![
+                AccountMeta::new(stranger.pubkey(), true),
+                AccountMeta::new(w.market, false),
+                AccountMeta::new(units, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::ID, false),
+            ],
+            data: vec![116],
+        },
+    );
+    assert!(r.is_ok(), "third-party wrapper tag 116: {}", logs(&r));
+    assert_eq!(w.svm.get_account(&units).map(|a| a.owner), Some(w.wrapper_id), "units ledger created");
+    admin_resolve(&mut w);
+    // Without the ledger (the pre-afr4 FEE_ONLY tail) the wrapper refuses the CPI.
+    let r = recover_terminal(&mut w, BUDGET, DEFAULT_OPTS);
+    assert!(r.is_err(), "units-less tag 29 on a unitised market");
+    // With the ledger in the tail (here after the creator account), tag 29 settles.
+    let caller = Pubkey::new_unique();
+    let accounts = vec![
+        AccountMeta::new_readonly(caller, false),
+        AccountMeta::new(w.pool, false),
+        AccountMeta::new(w.vault, false),
+        AccountMeta::new_readonly(w.vault_auth, false),
+        AccountMeta::new(w.market, false),
+        AccountMeta::new(w.wrapper_vault, false),
+        AccountMeta::new_readonly(w.wrapper_vault_auth, false),
+        AccountMeta::new_readonly(Pubkey::from_str(TOKEN_PROGRAM).unwrap(), false),
+        AccountMeta::new_readonly(w.wrapper_id, false),
+        AccountMeta::new(w.creator_ata, false),
+        AccountMeta::new(units, false),
+    ];
+    let mut data = vec![29u8];
+    data.extend_from_slice(&BUDGET.to_le_bytes());
+    let payer = w.payer.insecure_clone();
+    let r = send(&mut w.svm, &payer, &[], Instruction { program_id: w.stake_id, accounts, data });
+    assert!(r.is_ok(), "afr4: FEE_ONLY tag 29 with the units ledger: {}", logs(&r));
+    assert_eq!(token_amount(&w.svm, &w.creator_ata), BUDGET, "the creator's seed is forwarded");
+    let p = read_pool(&w.svm, &w.pool);
+    assert_eq!(token_amount(&w.svm, &w.vault), p.total_pool_value().unwrap(), "vault == books");
+}

@@ -438,6 +438,11 @@ pub enum StakeInstruction {
     /// their SPL owner: owner = vault_auth -> the stray to sweep; owner = `pool.admin` -> the
     /// creator's account, REQUIRED (`CreatorAccountRequired`, 46) whenever the settlement owes the
     /// creator something (`min(surplus, seed - forwarded) > 0`). Clients should always pass it.
+    /// afr4: FEE_ONLY also accepts, in any of the first three tail positions, the wrapper's
+    /// `InsuranceUnitsV20` PDA (`["ins_units", market]`): REQUIRED in practice once the market is
+    /// unitised (anyone may run wrapper tag 116 while Live), because wrapper tag 41 then needs the
+    /// ledger and an unsigned third-party settle naming vault_auth is refused (wrapper #819 r4).
+    /// An uncreated PDA is ignored. It changes only which tag-41 CPI is used, not the split.
     RecoverTerminalInsurance { amount: u64 },
 
     /// 30: AdminCloseSlab — F-9. CPI proxy for the wrapper's CloseSlab (tag 13).

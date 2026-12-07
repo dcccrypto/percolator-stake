@@ -4551,7 +4551,13 @@ fn process_recover_terminal_insurance(
     //   used. (Before, this refused for ever and the seed was stranded.)
     // * FEE_ONLY: up to two optional token accounts in any order, told apart by their SPL owner
     //   field: `vault_auth` -> the stray sweep (the pre-S1 [9]); `pool.admin` -> the creator's
-    //   account, needed whenever the terminal surplus belongs to the creator.
+    //   account, needed whenever the terminal surplus belongs to the creator. afr4: plus, in any
+    //   position, the wrapper's units ledger PDA when the market is unitised (anyone can run wrapper
+    //   tag 116 on a Live market, after which wrapper tag 41 requires the ledger). It only selects the
+    //   units-carrying CPI (`fee_only_cpi_units`); FEE_ONLY's close-out split stays the seed alone.
+    //   Before, a unitised FEE_ONLY market could leave only through a third party's UNSIGNED tag 41,
+    //   which wrapper #819 round 4 refuses (the module key must sign).
+    let mut fee_only_cpi_units: Option<&AccountInfo> = None;
     let (v5_units, creator, stray) = if first_loss {
         let units = *rest.first().ok_or(ProgramError::NotEnoughAccountKeys)?;
         let creator = *rest.get(1).ok_or(ProgramError::NotEnoughAccountKeys)?;
@@ -4570,7 +4576,18 @@ fn process_recover_terminal_insurance(
     } else {
         let mut creator: Option<&AccountInfo> = None;
         let mut stray: Option<&AccountInfo> = None;
-        for ai in rest.iter().take(2).copied() {
+        let (expected_units, _) = state::derive_wrapper_ins_units(percolator_program.key, market.key);
+        for ai in rest.iter().take(3).copied() {
+            if *ai.key == expected_units && fee_only_cpi_units.is_none() {
+                // The wrapper's own ledger (owner = this pool's wrapper). An uncreated PDA is simply not
+                // needed (the wrapper only asks for it once tag 116 created it), so it is ignored.
+                if ai.owner == percolator_program.key {
+                    fee_only_cpi_units = Some(ai);
+                } else if !ai.data_is_empty() {
+                    return Err(StakeError::InsuranceUnitsInvalid.into());
+                }
+                continue;
+            }
             if *ai.owner != crate::spl_token::id() {
                 return Err(ProgramError::IllegalOwner);
             }
@@ -4627,7 +4644,7 @@ fn process_recover_terminal_insurance(
             return Err(StakeError::MarketNotTerminal.into());
         }
         let before = read_vault_balance(vault)?;
-        if let Some(units) = v5_units {
+        if let Some(units) = v5_units.or(fee_only_cpi_units) {
             cpi::cpi_withdraw_insurance_terminal_v5(
                 percolator_program,
                 vault_auth,
