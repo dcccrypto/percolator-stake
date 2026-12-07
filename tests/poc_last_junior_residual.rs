@@ -496,6 +496,16 @@ fn world_untranched() -> World {
     svm.airdrop(&admin.pubkey(), 10_000_000_000).unwrap();
 
     let (market, mint) = build_live_market_v17(&mut svm, wrapper_id, token_program, &admin, &payer);
+    // authfreeze r3: stake InitTradingPool refuses a born-frozen market (50): a trading pool would occupy the PDA
+    // whose vault_auth the market's asset-0 insurance is frozen to. This suite's subject is the tranche maths of a
+    // mode-1 pool, so it plants the PRE-FREEZE market state (p4 bit 4 cleared) in which trading pools exist.
+    {
+        use percolator_stake::wrapper_layout::{ASSET0_P4_FLAGS_OFF, P4_FLAG_INSURANCE_AUTH_FROZEN};
+        let mut m = svm.get_account(&market).unwrap();
+        assert!(m.data[ASSET0_P4_FLAGS_OFF] & P4_FLAG_INSURANCE_AUTH_FROZEN != 0, "born frozen");
+        m.data[ASSET0_P4_FLAGS_OFF] &= !P4_FLAG_INSURANCE_AUTH_FROZEN;
+        svm.set_account(market, m).unwrap();
+    }
     let (pool_pda, _) = derive_pool_pda(&stake_id, &market);
     let (vault_auth, _) = derive_vault_authority(&stake_id, &pool_pda);
     let lp_mint = Pubkey::new_unique();

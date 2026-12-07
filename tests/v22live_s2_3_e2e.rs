@@ -808,6 +808,15 @@ fn m4_third_party_append_then_bind_is_refused_forever_on_base() {
 #[test]
 fn m4_init_trading_pool_also_refuses_nonzero_permissionless_init_fee() {
     let mut w = market_only();
+    // authfreeze r3: InitTradingPool refuses a born-frozen market (50, see
+    // `trading_pool_init_refused_on_born_frozen_market_and_creator_escapes`); the M-4 guard is pinned on the
+    // PRE-FREEZE market state (p4 bit 4 cleared) where trading pools still exist.
+    {
+        use percolator_stake::wrapper_layout::{ASSET0_P4_FLAGS_OFF, P4_FLAG_INSURANCE_AUTH_FROZEN};
+        let mut m = w.svm.get_account(&w.market).unwrap();
+        m.data[ASSET0_P4_FLAGS_OFF] &= !P4_FLAG_INSURANCE_AUTH_FROZEN;
+        w.svm.set_account(w.market, m).unwrap();
+    }
     let admin = w.admin.insecure_clone();
     assert!(set_init_fee(&mut w, &admin, 1_000_000).is_ok());
     let mut d = vec![13u8];
