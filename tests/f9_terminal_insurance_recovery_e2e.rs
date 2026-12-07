@@ -732,6 +732,15 @@ fn admin_close_slab(
     w: &mut World,
     signer: &Keypair,
 ) -> Result<(), litesvm::types::FailedTransactionMetadata> {
+    admin_close_slab_with_tail(w, signer, &[])
+}
+
+/// Stake tag 30 with trailing accounts after [9] (prog #816: the wrapper CloseSlab aux-PDA tail).
+fn admin_close_slab_with_tail(
+    w: &mut World,
+    signer: &Keypair,
+    tail: &[AccountMeta],
+) -> Result<(), litesvm::types::FailedTransactionMetadata> {
     let pool_dest = Pubkey::new_unique();
     let (mint, pool) = (w.mint, w.pool);
     set_token_account(&mut w.svm, pool_dest, &mint, &pool, 0);
@@ -748,7 +757,10 @@ fn admin_close_slab(
             AccountMeta::new(w.mint, false),
             AccountMeta::new(w.vault, false),
             AccountMeta::new_readonly(w.wrapper_id, false),
-        ],
+        ]
+        .into_iter()
+        .chain(tail.iter().cloned())
+        .collect(),
         data: vec![30u8],
     };
     let payer = w.payer.insecure_clone();
@@ -2351,4 +2363,108 @@ fn afr4_fee_only_unitised_market_tag29_passes_the_units_ledger() {
     assert_eq!(token_amount(&w.svm, &w.creator_ata), BUDGET, "the creator's seed is forwarded");
     let p = read_pool(&w.svm, &w.pool);
     assert_eq!(token_amount(&w.svm, &w.vault), p.total_pool_value().unwrap(), "vault == books");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// f1down-d5d3ee7 (prog #816, merged 6814fad9): wrapper CloseSlab closes the market's aux PDAs
+// (InsuranceUnits / LP-vault registry / CreatorFeePayee) to its signer and refuses Custom(137)
+// `CloseSlabAuxRentOpen` while one recorded in asset 0's marker is not passed. On a stake-owned
+// market the signer is the pool PDA, so AdminCloseSlab must forward the trailing accounts.
+
+const W_CLOSE_SLAB_AUX_RENT_OPEN: u32 = 137;
+const TAG_SET_CREATOR_FEE_PAYEE: u8 = 125;
+
+/// Wrapper tag 125 signed by the (still live) asset_admin = the creator: records a
+/// CreatorFeePayee PDA for asset 0 (marker count 1). Returns the PDA.
+fn set_creator_fee_payee(w: &mut World) -> Pubkey {
+    let (pda, _) = Pubkey::find_program_address(
+        &[b"creator_fee_payee", w.market.as_ref(), &0u16.to_le_bytes()],
+        &w.wrapper_id,
+    );
+    let mut d = vec![TAG_SET_CREATOR_FEE_PAYEE];
+    d.extend_from_slice(&0u16.to_le_bytes());
+    d.extend_from_slice(&read_u64(&w.svm, &w.market, ASSET0_MARKET_ID_OFF).to_le_bytes());
+    d.extend_from_slice(Pubkey::new_unique().as_ref());
+    d.extend_from_slice(&read_u64(&w.svm, &w.market, ASSET0_AUTHORITY_EPOCH_OFF).to_le_bytes());
+    let (admin, payer) = (w.admin.insecure_clone(), w.payer.insecure_clone());
+    send(
+        &mut w.svm,
+        &payer,
+        &[&admin],
+        Instruction {
+            program_id: w.wrapper_id,
+            accounts: vec![
+                AccountMeta::new(w.admin.pubkey(), true),
+                AccountMeta::new(w.market, false),
+                AccountMeta::new(pda, false),
+                AccountMeta::new_readonly(system_program::id(), false),
+            ],
+            data: d,
+        },
+    )
+    .unwrap_or_else(|e| panic!("SetCreatorFeePayee: {:?}\n{}", e.err, e.meta.logs.join("\n")));
+    assert!(w.svm.get_account(&pda).map(|a| a.lamports > 0).unwrap_or(false), "payee PDA created");
+    pda
+}
+
+/// Fail-first (red on d297af4: tag 30 dropped every account after [9], so the wrapper never saw
+/// the CreatorFeePayee and refused 137 even with it passed).
+///   * without the tail: wrapper 137, nothing closes (the whole close rolls back);
+///   * with the CreatorFeePayee after [9]: the market retires, the payee PDA is drained, and its
+///     rent reaches the admin through the existing pool-PDA refund forward (pool PDA unchanged).
+#[test]
+fn f1down_admin_close_slab_forwards_aux_tail_to_close_slab() {
+    let Some(mut w) = world("f1down_admin_close_slab_forwards_aux_tail_to_close_slab") else {
+        return;
+    };
+    let cfp = set_creator_fee_payee(&mut w);
+    let cfp_rent = w.svm.get_account(&cfp).unwrap().lamports;
+    admin_resolve(&mut w);
+    let r = recover_terminal(&mut w, BUDGET, DEFAULT_OPTS);
+    assert!(r.is_ok(), "tag 29: {}", logs(&r));
+
+    let admin = w.admin.insecure_clone();
+    let r = admin_close_slab(&mut w, &admin);
+    assert_eq!(custom(&r), Some(W_CLOSE_SLAB_AUX_RENT_OPEN), "no tail -> 137: {}", logs(&r));
+    assert_eq!(terminal(&w.svm, &w.market), WrapperTerminal::Resolved, "rolled back");
+    assert_eq!(w.svm.get_account(&cfp).unwrap().lamports, cfp_rent);
+
+    let admin_l0 = w.svm.get_account(&w.admin.pubkey()).unwrap().lamports;
+    let pool_l0 = w.svm.get_account(&w.pool).unwrap().lamports;
+    let market_l0 = w.svm.get_account(&w.market).unwrap().lamports;
+    let r = admin_close_slab_with_tail(&mut w, &admin, &[AccountMeta::new(cfp, false)]);
+    assert!(r.is_ok(), "tag 30 with the aux tail: {}", logs(&r));
+    assert_eq!(terminal(&w.svm, &w.market), WrapperTerminal::Closed, "tombstone");
+    assert_eq!(w.svm.get_account(&cfp).map(|a| a.lamports).unwrap_or(0), 0, "payee PDA drained");
+    assert_eq!(w.svm.get_account(&w.pool).unwrap().lamports, pool_l0, "pool PDA lamports unchanged");
+    let market_refund = market_l0 - w.svm.get_account(&w.market).unwrap().lamports;
+    let admin_l1 = w.svm.get_account(&w.admin.pubkey()).unwrap().lamports;
+    // The admin signs (fee paid by `payer`), so its gain is exactly what the pool PDA forwarded:
+    // the market's own refund + the wrapper vault rent (if closed) + the CreatorFeePayee rent.
+    assert!(
+        admin_l1 - admin_l0 >= market_refund + cfp_rent,
+        "admin got the market refund {} + payee rent {} (got {})",
+        market_refund,
+        cfp_rent,
+        admin_l1 - admin_l0
+    );
+    assert_eq!(read_pool(&w.svm, &w.pool).total_pool_value(), Some(STAKE));
+}
+
+/// The tail is forwarded as-is: an unrelated extra account is ignored by the wrapper (a market
+/// with an empty marker still closes), and a read-only foreign account cannot be drained.
+#[test]
+fn f1down_admin_close_slab_extra_tail_on_aux_free_market_is_harmless() {
+    let Some(mut w) = world("f1down_admin_close_slab_extra_tail_on_aux_free_market_is_harmless") else {
+        return;
+    };
+    admin_resolve(&mut w);
+    assert!(recover_terminal(&mut w, BUDGET, DEFAULT_OPTS).is_ok());
+    let stray = Pubkey::new_unique();
+    w.svm.airdrop(&stray, 5_000_000).unwrap();
+    let admin = w.admin.insecure_clone();
+    let r = admin_close_slab_with_tail(&mut w, &admin, &[AccountMeta::new_readonly(stray, false)]);
+    assert!(r.is_ok(), "tag 30: {}", logs(&r));
+    assert_eq!(terminal(&w.svm, &w.market), WrapperTerminal::Closed);
+    assert_eq!(w.svm.get_account(&stray).unwrap().lamports, 5_000_000, "stray untouched");
 }

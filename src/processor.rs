@@ -4925,10 +4925,12 @@ fn process_admin_close_slab(program_id: &Pubkey, accounts: &[AccountInfo]) -> Pr
         pool_dest,
         token_program,
         mint,
+        // 10..: the wrapper CloseSlab aux-PDA tail (prog #816), forwarded as-is.
+        accounts.get(10..).unwrap_or(&[]),
         pool_seeds,
     )?;
 
-    // Forward the rent refund to the admin (the pool PDA is ours, so we may debit it).
+    // Forward the rent refund to the admin (includes the aux-PDA rent CloseSlab pays the pool PDA) (the pool PDA is ours, so we may debit it).
     let refund = pool_pda
         .lamports()
         .checked_sub(lamports_before)
