@@ -74,6 +74,8 @@ const E_NOTHING_TO_RECOVER: u32 = 31;
 const E_UNSUPPORTED_WRAPPER_LAYOUT: u32 = 32;
 const E_CREATOR_ACCOUNT_REQUIRED: u32 = 46;
 const E_INSURANCE_CUSTODY_NOT_BOUND: u32 = 47;
+/// authfreeze: `StakeError::InsuranceAuthorityFrozen`.
+const E_INSURANCE_AUTHORITY_FROZEN: u32 = 50;
 const E_MULTI_ASSET_NOT_SUPPORTED: u32 = 48;
 const E_INSURANCE_READINGS_DIVERGED: u32 = 44;
 /// FEE_ONLY growth-plan reading: the engine `insurance` balance in a market account (pinned
@@ -1343,11 +1345,12 @@ fn f9_fee_only_bind_records_creator_seed_from_real_wrapper() {
     let raw = u128::from_le_bytes(m.data[MARKET_INSURANCE_OFF..MARKET_INSURANCE_OFF + 16].try_into().unwrap());
     assert_eq!(raw, BUDGET as u128, "PIN: engine insurance at byte 941 on the real wrapper");
     assert_eq!(read_pool(&w.svm, &w.pool).creator_seed_atoms(), BUDGET);
+    // authfreeze r3: the market is born frozen to vault_auth, so the first Bind recorded the seed and every repeat
+    // Bind is refused with 50 (the seed is recorded once), whether the pool is passed read-only or writable.
     let r = bind_again(&mut w, false);
-    assert_eq!(custom(&r), Some(E_INVALID_ACCOUNT), "{}", logs(&r));
+    assert_eq!(custom(&r), Some(E_INSURANCE_AUTHORITY_FROZEN), "{}", logs(&r));
     let r = bind_again(&mut w, true);
-    assert!(r.is_err());
-    assert_ne!(custom(&r), Some(E_INVALID_ACCOUNT), "{}", logs(&r));
+    assert_eq!(custom(&r), Some(E_INSURANCE_AUTHORITY_FROZEN), "{}", logs(&r));
     assert_eq!(read_pool(&w.svm, &w.pool).creator_seed_atoms(), BUDGET);
 }
 
@@ -1622,48 +1625,31 @@ fn custody(w: &World) -> ([u8; 32], [u8; 32]) {
         .expect("pinned market")
 }
 
-/// M-2 on the real wrapper (FEE_ONLY, Live, not burned):
-///   * PIN: after the bind, asset 0's insurance authority (1422) and operator (1454) are vault_auth.
-///   * Tag 22 (operator back to the creator) with a read-only pool: 16, nothing moves.
-///   * Tag 22 writable: the operator is the creator's again AND the seed record is cleared.
-///   * BurnAssetAdmin now refuses with 47 (custody not bound); nothing burned.
-///   * Tag 20 (authority back) also clears; a re-bind (tag 19) records a fresh seed and restores
-///     custody; then the burn succeeds.
-///
-/// NEGATIVE CONTROL: on 8291e92 the record survives tag 22 (stale seed) and the burn succeeds
-/// with the operator on the creator.
+/// M-2 on the real wrapper (FEE_ONLY, Live, not burned), authfreeze r3 (born-frozen market):
+///   * PIN: asset 0's insurance authority and operator are vault_auth (born so at InitMarket; Bind verified it).
+///   * Tag 22 (operator back to the creator) and tag 20 (authority back) are refused, read-only or writable pool:
+///     nothing moves and the seed record stays (the pre-freeze "rotate back clears the seed" path cannot run: a
+///     freeze-aware wrapper refuses asset-0 kinds 1/2 with 138 whatever the caller).
+///   * BurnAssetAdmin succeeds (custody is bound from birth).
 #[test]
 fn closeout_m2_rotate_back_clears_seed_and_burn_requires_custody() {
     let Some(mut w) = world("closeout_m2_rotate_back_clears_seed_and_burn_requires_custody") else {
         return;
     };
     let va = w.vault_auth.to_bytes();
-    let me = w.admin.pubkey().to_bytes();
-    assert_eq!(custody(&w), (va, va), "PIN: authority @1422 and operator @1454 = vault_auth");
+    assert_eq!(custody(&w), (va, va), "PIN: authority and operator = vault_auth");
     assert_eq!(read_pool(&w.svm, &w.pool).creator_seed_atoms(), BUDGET);
-    let r = rotate(&mut w, 22, false);
-    assert_eq!(custom(&r), Some(E_INVALID_ACCOUNT), "read-only v5 pool: {}", logs(&r));
-    assert_eq!(custody(&w), (va, va));
-    let r = rotate(&mut w, 22, true);
-    assert!(r.is_ok(), "tag 22: {}", logs(&r));
-    assert_eq!(custody(&w), (va, me), "operator back with the creator");
-    let p = read_pool(&w.svm, &w.pool);
-    assert!(!p.creator_seed_recorded(), "seed record cleared");
-    assert_eq!(p.creator_seed_atoms(), 0);
-    let r = burn(&mut w);
-    assert_eq!(custom(&r), Some(E_INSURANCE_CUSTODY_NOT_BOUND), "{}", logs(&r));
-    assert!(!read_pool(&w.svm, &w.pool).asset_admin_burned());
-    let r = rotate(&mut w, 20, true);
-    assert!(r.is_ok(), "tag 20: {}", logs(&r));
-    assert_eq!(custody(&w), (me, me));
-    let r = burn(&mut w);
-    assert_eq!(custom(&r), Some(E_INSURANCE_CUSTODY_NOT_BOUND), "{}", logs(&r));
-    let r = bind_again(&mut w, true);
-    assert!(r.is_ok(), "re-bind: {}", logs(&r));
-    assert_eq!(custody(&w), (va, va));
-    let p = read_pool(&w.svm, &w.pool);
-    assert!(p.creator_seed_recorded());
-    assert_eq!(p.creator_seed_atoms(), BUDGET, "fresh seed at the re-bind");
+    for (tag, writable) in [(22u8, false), (22, true), (20, false), (20, true)] {
+        let r = rotate(&mut w, tag, writable);
+        assert!(r.is_err(), "tag {tag} (pool writable={writable}) on a born-frozen market must be refused");
+        if writable {
+            assert_eq!(custom(&r), Some(E_INSURANCE_AUTHORITY_FROZEN), "tag {tag}: {}", logs(&r));
+        }
+        assert_eq!(custody(&w), (va, va), "custody never moves");
+        let p = read_pool(&w.svm, &w.pool);
+        assert!(p.creator_seed_recorded(), "seed record kept");
+        assert_eq!(p.creator_seed_atoms(), BUDGET);
+    }
     let r = burn(&mut w);
     assert!(r.is_ok(), "burn with custody bound: {}", logs(&r));
     assert!(read_pool(&w.svm, &w.pool).asset_admin_burned());
@@ -1718,11 +1704,12 @@ fn closeout_m1b_multi_asset_bind_refused_forged() {
     let off = percolator_stake::wrapper_layout::MARKET_MAX_MARKET_SLOTS_OFF;
     let d = w.svm.get_account(&w.market).unwrap().data;
     assert_eq!(u32::from_le_bytes(d[off..off + 4].try_into().unwrap()), 1, "PIN @626");
-    let me = w.admin.pubkey().to_bytes();
+    // authfreeze r3: custody is vault_auth from InitMarket (born frozen), before any Bind.
+    let va = w.vault_auth.to_bytes();
     market_wr(&mut w, off, &2u32.to_le_bytes());
     let r = bind_again(&mut w, true);
     assert_eq!(custom(&r), Some(E_MULTI_ASSET_NOT_SUPPORTED), "{}", logs(&r));
-    assert_eq!(custody(&w), (me, me), "custody unchanged");
+    assert_eq!(custody(&w), (va, va), "custody unchanged");
     assert!(!read_pool(&w.svm, &w.pool).creator_seed_recorded());
     market_wr(&mut w, off, &1u32.to_le_bytes());
     let r = bind_again(&mut w, true);

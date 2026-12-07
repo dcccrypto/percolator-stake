@@ -38,7 +38,10 @@ use std::str::FromStr;
 
 // ---- Program IDs (mirrors n6_marketauth_rotation_e2e.rs / v16_stake_insurance_e2e.rs) ----
 const WRAPPER_MAINNET: &str = "ESa89R5Es3rJ5mnwGybVRG1GrNt9etP11Z5V2QWD4edv";
-const STAKE_ID: &str = "9tbLt8fs1C7cJRXAyiGY7Ub88AT7MLWpxLqFNVCkqzA6";
+// authfreeze r3 (afr3): mount stake at its declare_id = the wrapper's pinned STAKE_PROGRAM_ID (devnet). A freeze-aware
+// wrapper births asset 0's insurance keys = vault_auth under THAT id, so stake mounted elsewhere sees a market frozen
+// to a foreign key (InitPool 50). Was the scratch id 9tbLt8fs1C7cJRXAyiGY7Ub88AT7MLWpxLqFNVCkqzA6.
+const STAKE_ID: &str = "7JrgAUHi4PxaRv5JKHoGAxodDFbozYexpERei66Xgq4V";
 const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const MARKET_LEN_V17_CAP1: usize = 4107; // v2.2 cap-1 market (592 + 790 + 2725): engine slot 1637 + 32 raw_basis_sum + 32 provider_protection floors = 1701; wrapper region 1024. Was 4043 after the #354 header-only pin, 4059 on live db019142 (806+2661); was 3147 (v17), 3675 (v2.1)
 // 3147 = MARKET_GROUP_OFF(592 = HEADER_LEN 16 + WRAPPER_CONFIG_LEN 576)

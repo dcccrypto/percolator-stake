@@ -975,6 +975,46 @@ fn init_trading_pool(w: &mut World) -> TxResult {
     init_pool_with(w, d)
 }
 
+/// Wrapper ResolveMarket (tag 19) signed by the creator as `marketauth` (no stake pool exists).
+fn creator_resolve(w: &mut World) {
+    use percolator_stake::wrapper_layout::{ASSET0_AUTHORITY_EPOCH_OFF, MARKET_ASSET_GENERATION_FRONTIER_OFF};
+    let d = w.svm.get_account(&w.market).unwrap().data;
+    let rd = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    let mut data = vec![19u8];
+    data.extend_from_slice(&rd(MARKET_ASSET_GENERATION_FRONTIER_OFF).to_le_bytes());
+    data.extend_from_slice(&rd(ASSET0_AUTHORITY_EPOCH_OFF).to_le_bytes());
+    let ix = Instruction {
+        program_id: w.wrapper_id,
+        accounts: vec![AccountMeta::new_readonly(w.admin.pubkey(), true), AccountMeta::new(w.market, false)],
+        data,
+    };
+    let (admin, payer) = (w.admin.insecure_clone(), w.payer.insecure_clone());
+    let r = send_ixs(&mut w.svm, &payer, &[&admin], vec![ix]);
+    assert!(r.is_ok(), "creator ResolveMarket: {}", logs(&r));
+}
+
+/// authfreeze r3: the wrapper's no-pool escape, tag 41 SIGNED by the creator (`marketauth`) into its own token
+/// account, with the market's derived (empty) stake pool address at [6].
+fn creator_no_pool_escape(w: &mut World, creator: Pubkey, dest: Pubkey, pool: Pubkey, amount: u64) -> TxResult {
+    let mut d = vec![41u8];
+    d.extend_from_slice(&(amount as u128).to_le_bytes());
+    let ix = Instruction {
+        program_id: w.wrapper_id,
+        accounts: vec![
+            AccountMeta::new_readonly(creator, true),
+            AccountMeta::new(w.market, false),
+            AccountMeta::new(dest, false),
+            AccountMeta::new(w.wrapper_vault, false),
+            AccountMeta::new_readonly(w.wrapper_vault_auth, false),
+            AccountMeta::new_readonly(Pubkey::from_str(TOKEN_PROGRAM).unwrap(), false),
+            AccountMeta::new_readonly(pool, false),
+        ],
+        data: d,
+    };
+    let (admin, payer) = (w.admin.insecure_clone(), w.payer.insecure_clone());
+    send_ixs(&mut w.svm, &payer, &[&admin], vec![ix])
+}
+
 /// Wrapper tag 41 WithdrawInsurance, unsigned (permissionless once the market is Resolved and
 /// empty): pays `authority`'s terminal insurance budget into `dest`, a token account it owns.
 fn withdraw_insurance(w: &mut World, authority: Pubkey, dest: Pubkey, amount: u64) -> TxResult {
@@ -996,51 +1036,29 @@ fn withdraw_insurance(w: &mut World, authority: Pubkey, dest: Pubkey, amount: u6
     send_ixs(&mut w.svm, &payer, &[], vec![ix])
 }
 
-/// The bind refuses a trading LP pool (17) before any CPI: custody stays with the creator and no
-/// seed is recorded, so after the resolve the creator withdraws its own insurance with tag 41 and
-/// nothing is payable to the pool. On the base build the bind succeeds and this test fails at the
-/// bind assert.
+/// authfreeze r3 (NEW-1 variant): a freeze-aware wrapper births asset 0's insurance keys = the `vault_auth` of the
+/// market's stake pool PDA, which a trading LP pool (mode 1) would occupy. A trading pool can neither Bind (17) nor
+/// recover terminal insurance (stake 29 refuses mode 1), so the creator's seed would be stranded behind it. Stake
+/// InitTradingPool therefore refuses a born-frozen market (50) before creating anything; the pool PDA stays empty,
+/// so after the resolve the creator takes its own seed back through the wrapper's no-pool escape (tag 41 signed as
+/// marketauth, derived pool address passed).
 #[test]
-fn trading_pool_bind_is_refused_and_custody_stays_with_the_creator() {
+fn trading_pool_init_refused_on_born_frozen_market_and_creator_escapes() {
     let mut w = market_only();
-    assert!(init_trading_pool(&mut w).is_ok());
-    assert_eq!(read_pool(&w.svm, &w.pool).pool_mode, 1);
-    let alice = deposit(&mut w, STAKE);
-    let me = w.admin.pubkey().to_bytes();
-    let r = bind(&mut w);
-    assert_eq!(custom(&r), Some(E_INVALID_POOL_MODE), "{}", logs(&r));
-    let invoke = format!("Program {} invoke", w.wrapper_id);
+    let r = init_trading_pool(&mut w);
+    assert_eq!(custom(&r), Some(50), "InitTradingPool on a born-frozen market: {}", logs(&r));
     assert!(
-        !logs(&r).contains(&invoke),
-        "refused before any wrapper CPI: {}",
-        logs(&r)
+        w.svm.get_account(&w.pool).map_or(true, |a| a.data.is_empty()),
+        "no pool created at the derived PDA"
     );
-    assert_eq!(custody(&w), (me, me), "custody never moves");
-    assert!(
-        !read_pool(&w.svm, &w.pool).creator_seed_recorded(),
-        "no seed recorded"
-    );
+    let va = w.vault_auth.to_bytes();
+    assert_eq!(custody(&w), (va, va), "custody is the (absent) pool's vault_auth, frozen");
     w.svm.warp_to_slot(now(&w) + 1_000);
-    admin_resolve(&mut w);
-    let (vault_auth, vault, admin, creator_ata) =
-        (w.vault_auth, w.vault, w.admin.pubkey(), w.creator_ata);
-    let r = withdraw_insurance(&mut w, vault_auth, vault, 1);
-    assert_eq!(
-        custom(&r),
-        Some(21),
-        "nothing is payable to the pool: {}",
-        logs(&r)
-    );
-    let r = withdraw_insurance(&mut w, admin, creator_ata, BUDGET);
-    assert!(r.is_ok(), "the creator's own tag 41: {}", logs(&r));
-    assert_eq!(
-        token_amount(&w.svm, &w.creator_ata),
-        BUDGET,
-        "the creator gets its insurance back"
-    );
-    w.svm.warp_to_slot(now(&w) + 10);
-    // The first depositor's stake less the 1,000 dead shares minted at the genesis deposit.
-    assert_eq!(withdraw_all(&mut w, &alice), STAKE - 1_000);
+    creator_resolve(&mut w); // no pool: the creator is still marketauth and resolves directly (wrapper tag 19)
+    let (admin, creator_ata, pool) = (w.admin.pubkey(), w.creator_ata, w.pool);
+    let r = creator_no_pool_escape(&mut w, admin, creator_ata, pool, BUDGET);
+    assert!(r.is_ok(), "the creator's no-pool escape (tag 41): {}", logs(&r));
+    assert_eq!(token_amount(&w.svm, &w.creator_ata), BUDGET, "the creator gets its insurance back");
 }
 
 /// The guard leaves insurance LP pools alone: a FEE_ONLY and a FIRST_LOSS InitPool still bind,
@@ -1064,13 +1082,10 @@ fn insurance_pool_bind_still_works_for_both_risk_modes() {
         let va = w.vault_auth.to_bytes();
         assert_eq!(custody(&w), (va, va));
         assert_eq!(read_pool(&w.svm, &w.pool).creator_seed_atoms(), BUDGET);
-        // A repeat bind reaches the wrapper CPI and is refused there: the log line the trading-pool
-        // test checks for is the one a CPI writes.
+        // authfreeze r3: born-frozen market, so a repeat bind is refused by stake (50, seed recorded once) before
+        // any wrapper CPI.
         let r = bind(&mut w);
-        assert!(
-            logs(&r).contains(&format!("Program {} invoke", w.wrapper_id)),
-            "{}",
-            logs(&r)
-        );
+        assert_eq!(custom(&r), Some(50), "{}", logs(&r));
+        assert!(!logs(&r).contains(&format!("Program {} invoke", w.wrapper_id)), "{}", logs(&r));
     }
 }
