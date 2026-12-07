@@ -2472,10 +2472,11 @@ fn process_bind_insurance_authority(
     // single-asset with permissionless init fee 0, which then can never change) and a stale K/F cohort on
     // asset 0 (44; retry in one transaction: crank to the current slot, refresh every positioned
     // asset-0 account, then bind; or bind before the market has any position, L-4).
-    // `net_deployed` (staker principal flushed and not yet recovered) is subtracted defensively:
-    // it is always 0 here, because a FIRST_LOSS sync tops up as `vault_auth`, which the wrapper
-    // refuses until this bind has made it the insurance authority. The pool account must be
-    // writable for every v5 pool.
+    // `net_deployed` (staker principal flushed and not yet recovered) is subtracted: on a pre-freeze
+    // market it is 0 here (the wrapper refused `vault_auth` top-ups until the bind), but on a
+    // born-frozen market `vault_auth` is the authority from InitMarket, so a FIRST_LOSS sync can
+    // deploy before this bind (authfreeze r3, council round-2 finding 8); subtracting it keeps that
+    // staker principal out of the creator seed. The pool account must be writable for every v5 pool.
     let creator_seed = if v5_pool {
         validate_account_writable(pool_pda)?;
         if slab.owner != percolator_program.key {
@@ -4157,6 +4158,19 @@ fn process_init_trading_pool(
     cooldown_slots: u64,
     deposit_cap: u64,
 ) -> ProgramResult {
+    // authfreeze r3 (council round 2, NEW-1 variant): a freeze-aware wrapper births asset 0's insurance keys = the
+    // vault_auth of THIS pool PDA (frozen). A trading pool (mode 1) can neither Bind (17) nor recover terminal
+    // insurance (tag 29 refuses mode 1), so it would strand the creator's seed behind a key nobody can use. Refuse
+    // before anything is created: the pool PDA stays empty, so the wrapper's no-pool escape (tag 41 signed by
+    // marketauth with the derived pool address) remains the creator's exit. Pre-freeze markets are unaffected.
+    if let (Some(slab), Some(percolator_program)) = (accounts.get(1), accounts.get(7)) {
+        if slab.owner == percolator_program.key
+            && state::read_wrapper_insurance_auth_frozen(&slab.try_borrow_data()?) == Some(true)
+        {
+            msg!("InitTradingPool: market insurance authority is frozen to the insurance pool's vault_auth");
+            return Err(StakeError::InsuranceAuthorityFrozen.into());
+        }
+    }
     // Reuse InitPool logic. A trading-LP pool never deploys into insurance (FEE_ONLY).
     process_init_pool(
         program_id,

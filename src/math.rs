@@ -621,7 +621,8 @@ pub fn closeout_creator_share(
 /// * `vault`: the wrapper caps every withdrawal at the engine vault.
 /// * The hidden K/F loss reservation is not computed here: the bind refuses while asset 0 has a
 ///   stale cohort (then the reservation is exactly 0, engine `kernel_kf_hidden_loss_bound`).
-/// * `net_deployed`: staker principal deployed and not recovered (always 0 at bind; defensive).
+/// * `net_deployed`: staker principal deployed and not recovered (0 at a pre-freeze bind; on a born-frozen
+///   market a FIRST_LOSS sync may deploy before the bind, so it is subtracted, authfreeze r3).
 ///
 /// Always `seed <= asset0_budget`, `seed <= insurance - reserved`, `seed <= vault`.
 /// Kani: `kani_closeout_seed_at_bind_excludes_claims`.
