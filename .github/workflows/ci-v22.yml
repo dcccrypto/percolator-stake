@@ -1,0 +1,133 @@
+name: CI v2.2
+
+# 2026-12-08 (v22dev/dev-prog, readiness item 6). The v2.2 stake base had no CI: ci.yml runs on
+# main only, and it cannot simply be pointed at this branch. It pins the wrapper/engine siblings to
+# the DEPLOYED mainline (15eb8b0c / f53be74a) and its drift guard compares against prog main's
+# WRAPPER_DEPLOYED. v2.2 stake is written against the v2.2 wrapper (feat/v22-rc23-2026-10-22, the
+# 4107-byte market of engine 514e416d), so that pairing would be red for a non-code reason
+# (v22par/cibase.md item 2).
+#
+# This workflow pins the siblings the way percolator-prog's own ci.yml does for its stake sibling:
+#   - the wrapper is pinned by full SHA (V22_WRAPPER below, a feat/v22-rc23-2026-10-22 commit);
+#   - the engine is NOT pinned here. It is read from THAT wrapper commit's
+#     ci/deployed-refs.env ENGINE_CI_SIBLING, so the wrapper/engine pair is always the one the
+#     wrapper's own CI built and tested (#286: an unpinned engine is how a trunk went red with
+#     neither repo changing);
+#   - the same SBF toolchain as prog's CI (cargo-build-sbf 3.1.14 = 3.1.15 bytes, platform-tools v1.52).
+#
+# Drift guard: the run FAILS if V22_WRAPPER is no longer on feat/v22-rc23-2026-10-22 (the branch was
+# rewritten), and prints a notice with the commit count when the pin is behind the branch tip. Moving
+# the pin is a deliberate edit of V22_WRAPPER, reviewed like any other sibling bump.
+on:
+  push:
+    branches: [fix/v22-stake-310-313-combined, release/v22-stake]
+  pull_request:
+    branches: [fix/v22-stake-310-313-combined, release/v22-stake]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # percolator-prog feat/v22-rc23-2026-10-22 @ 2862faf6 (8 Dec 2026, after #829). Its
+  # deployed-refs.env names STAKE_CI_SIBLING 08ed28db, a commit on this stake base.
+  V22_WRAPPER: 2862faf691e7f70ae0196bb4ff40cd82fa6775ad
+  V22_WRAPPER_BRANCH: feat/v22-rc23-2026-10-22
+  SOLANA_CLI_VERSION: "3.1.14"  # = prog ci.yml; 3.1.15 was deleted upstream, byte-identical
+
+jobs:
+  test:
+    name: Test (v2.2 wrapper sibling)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: percolator-stake
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: dcccrypto/percolator-prog
+          path: percolator-prog
+          ref: ${{ env.V22_WRAPPER }}
+          fetch-depth: 0
+          token: ${{ secrets.PERCOLATOR_PROG_TOKEN || github.token }}
+
+      - name: Drift guard + read the wrapper's engine pin
+        id: refs
+        run: |
+          set -euo pipefail
+          cd percolator-prog
+          git fetch -q origin "$V22_WRAPPER_BRANCH"
+          tip=$(git rev-parse FETCH_HEAD)
+          if ! git merge-base --is-ancestor "$V22_WRAPPER" "$tip"; then
+            echo "::error::V22_WRAPPER $V22_WRAPPER is not on $V22_WRAPPER_BRANCH (tip $tip): the branch was rewritten. Re-pin deliberately."
+            exit 1
+          fi
+          behind=$(git rev-list --count "$V22_WRAPPER..$tip")
+          if [ "$behind" -gt 0 ]; then
+            echo "::notice::wrapper pin is $behind commit(s) behind $V22_WRAPPER_BRANCH tip $tip; move V22_WRAPPER when the stake should test against it."
+          fi
+          engine=$(grep -E '^ENGINE_CI_SIBLING=' ci/deployed-refs.env | cut -d= -f2)
+          [ -n "$engine" ] || { echo "::error::ENGINE_CI_SIBLING missing in the pinned wrapper's deployed-refs.env"; exit 1; }
+          echo "wrapper  : $V22_WRAPPER"
+          echo "engine   : $engine (ENGINE_CI_SIBLING of that wrapper commit)"
+          echo "wrapper STAKE_CI_SIBLING: $(grep -E '^STAKE_CI_SIBLING=' ci/deployed-refs.env | cut -d= -f2)"
+          echo "ENGINE_CI_SIBLING=$engine" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: dcccrypto/percolator
+          path: percolator
+          ref: ${{ steps.refs.outputs.ENGINE_CI_SIBLING }}
+          token: ${{ secrets.PERCOLATOR_PROG_TOKEN || github.token }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@1780873c7b576612439a134613cc4cc74ce5538c # v1
+        with:
+          toolchain: stable
+          # see ci.yml: the action's default "-D warnings" would apply to the sibling crates too.
+          rustflags: ""
+
+      - name: Install the deploy solana toolchain (cargo-build-sbf, = prog ci.yml)
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/v${SOLANA_CLI_VERSION}/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+      - name: Build stake BPF program
+        working-directory: percolator-stake
+        run: cargo build-sbf -- --features devnet
+
+      - name: Build wrapper BPF program (v2.2, --features devnet)
+        working-directory: percolator-prog
+        # build.rs enforces ENGINE_CI_SIBLING against ../percolator (GH#503), so a mismatched
+        # engine fails here rather than building something nobody ships.
+        run: cargo build-sbf -- --features devnet
+
+      # Same guard as ci.yml: the e2e suites pass VACUOUSLY when a .so is missing.
+      - name: Assert both .so artifacts exist
+        run: |
+          set -euo pipefail
+          for f in percolator-stake/target/deploy/percolator_stake.so percolator-prog/target/deploy/percolator_prog.so; do
+            [ -f "$f" ] || { echo "::error::missing $f — e2e suites would silently skip"; exit 1; }
+            echo "$f $(wc -c < "$f") B sha256 $(sha256sum "$f" | cut -d' ' -f1)"
+          done
+
+      - name: Test
+        working-directory: percolator-stake
+        run: cargo test --features no-entrypoint --no-fail-fast
+
+  build-lint:
+    name: Build + clippy + fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@1780873c7b576612439a134613cc4cc74ce5538c # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - run: cargo build --features no-entrypoint
+      - run: cargo clippy --features no-entrypoint -- -D warnings
+      - run: cargo fmt --all -- --check
